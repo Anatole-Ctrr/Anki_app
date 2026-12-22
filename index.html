@@ -2,9 +2,15 @@
 <html lang="fr" class="h-full">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lecteur & Révision Anki Web</title>
-  <!-- Tailwind CSS via CDN -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#2563eb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Anki Cards • Apprentissage</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%232563eb%22/><text x=%2250%25%22 y=%2255%25%22 dominant-baseline=%22central%22 text-anchor=%22middle%22 font-size=%2256%22 font-family=%22sans-serif%22 font-weight=%22900%22 fill=%22white%22>A</text></svg>">
+
+  <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -24,17 +30,17 @@
       }
     }
   </script>
-  <!-- Custom CSS -->
-  <link rel="stylesheet" href="css/style.css">
-  <!-- JSZip pour décompression .apkg côté client (embarqué localement) -->
+
+  <!-- Styles App & 3D Flashcards -->
+  <link rel="stylesheet" href="css/style.css?v=2">
+
+  <!-- Dépendances Anki locales (100% Client-Side) -->
   <script src="vendor/jszip.min.js"></script>
-  <!-- fzstd pour décompression Zstandard des paquets Anki récents (.anki21) (local) -->
   <script src="vendor/fzstd.js"></script>
-  <!-- sql.js (WebAssembly SQLite embarqué localement) -->
   <script src="vendor/sql-wasm.js"></script>
-  <!-- Marked.js pour le rendu Markdown enrichi (local) -->
   <script src="vendor/marked.min.js"></script>
-  <!-- Configuration et moteur MathJax 3 pour le rendu LaTeX -->
+
+  <!-- MathJax 3 pour le rendu LaTeX éventuel -->
   <script>
     window.MathJax = {
       tex: {
@@ -49,419 +55,328 @@
     };
   </script>
   <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
-  <!-- Chart.js pour graphiques de statistiques -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <!-- Stockage persistant IndexedDB pour la bibliothèque Anatole -->
+
+  <!-- Stockage IndexedDB local -->
   <script src="js/library_store.js"></script>
-  <!-- Stockage persistant IndexedDB pour le Mode Apprentissage -->
   <script src="js/learn_store.js"></script>
-  <!-- Firebase SDK (Auth + Firestore) pour la synchronisation PC <-> Téléphone -->
+
+  <!-- Firebase SDK (Auth Google + Firestore temps réel) -->
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
-  <script src="js/firebase_config.js"></script>
-  <script src="js/cloud_sync.js"></script>
+  <script src="js/firebase_config.js?v=2"></script>
+  <script src="js/cloud_sync.js?v=2"></script>
 </head>
-<body class="bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 min-h-full flex flex-col font-sans antialiased">
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 h-[100dvh] flex flex-col overflow-hidden font-sans antialiased">
 
-  <!-- En-tête / Barre de navigation -->
-  <header class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 sticky top-0 z-30 shadow-sm">
-    <div class="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-      <div class="flex items-center space-x-3">
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white font-black text-xl shadow-md shadow-blue-500/20">
-          A
-        </div>
-        <div>
-          <h1 class="font-bold text-lg leading-tight tracking-tight text-slate-900 dark:text-white">Anki Web Player</h1>
-          <p class="text-xs text-slate-500 dark:text-slate-400">Bibliothèque & Révision Quizlet local</p>
-        </div>
+  <!-- ======================================================================
+       BARRE SUPÉRIEURE (APP HEADER)
+       ====================================================================== -->
+  <header class="h-14 shrink-0 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-3 sm:px-5 flex items-center justify-between gap-2 z-30">
+    <!-- Gauche : Menu Mobile + Logo / Paquet actif -->
+    <div class="flex items-center gap-2.5 min-w-0">
+      <button id="btn-open-drawer" type="button" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer" aria-label="Ouvrir mes paquets">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+
+      <div class="hidden lg:flex w-8 h-8 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-500 items-center justify-center text-white font-black text-base shadow-sm shrink-0">
+        A
       </div>
 
-      <!-- Badges de Gamification (Header) -->
-      <div id="gamification-header" class="hidden sm:flex items-center space-x-3">
-        <div class="flex items-center space-x-1 px-3 py-1 rounded-full bg-amber-50 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-800/50 text-xs font-bold shadow-sm" title="Série quotidienne de révision">
-          <span>🔥</span>
-          <span id="user-streak">0j</span>
-        </div>
+      <div class="min-w-0">
+        <h1 id="header-deck-title" class="font-bold text-sm sm:text-base text-slate-900 dark:text-white truncate">Anki Cards</h1>
+        <p id="header-deck-subtitle" class="text-[11px] text-slate-500 dark:text-slate-400 truncate">Sélectionnez un paquet</p>
       </div>
+    </div>
 
-      <!-- Actions de navigation (affichées après chargement) -->
-      <div id="header-actions" class="flex items-center space-x-2 sm:space-x-3">
-        <span id="cloud-sync-badge" class="hidden md:inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-600" title="État de la synchronisation Cloud">
-          <span id="cloud-sync-dot" class="w-2 h-2 rounded-full bg-slate-400"></span>
-          <span id="cloud-sync-text">Local</span>
-        </span>
-        <button id="cloud-auth-btn" class="text-xs font-semibold px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition-colors inline-flex items-center gap-1.5 cursor-pointer" title="Synchroniser votre progression entre PC et téléphone via Google">
-          ☁️ Synchro Google
-        </button>
-        <button id="toggle-library-btn" class="hidden sm:inline-flex text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-600 transition-colors items-center gap-1.5">
-          📂 Ma Bibliothèque (<span id="library-count-badge">0</span>)
-        </button>
-        <button id="btn-new-deck" class="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">
-          📁 Ajouter un .apkg
-        </button>
-      </div>
+    <!-- Droite : État Synchro + Bouton Google -->
+    <div class="flex items-center gap-2 shrink-0">
+      <span id="cloud-sync-badge" class="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700" title="État de la synchronisation">
+        <span id="cloud-sync-dot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+        <span id="cloud-sync-text">Local</span>
+      </span>
+
+      <button id="cloud-auth-btn" type="button" class="text-xs font-semibold px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition-colors inline-flex items-center gap-1.5 cursor-pointer" title="Synchroniser entre PC et téléphone">
+        <span>☁️</span>
+        <span id="cloud-auth-label" class="hidden xs:inline sm:inline">Google</span>
+      </button>
     </div>
   </header>
 
-  <!-- Zone Principale -->
-  <main class="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6 flex flex-col">
+  <!-- Barre de progression globale fine -->
+  <div class="w-full h-1.5 shrink-0 bg-slate-200 dark:bg-slate-800 overflow-hidden">
+    <div id="global-progress-bar" class="h-full w-0 bg-gradient-to-r from-blue-500 via-indigo-500 to-emerald-500 transition-all duration-300"></div>
+  </div>
 
-    <!-- 1. ÉCRAN DE TÉLÉVERSEMENT (Initial) -->
-    <section id="upload-section" class="my-auto py-10 flex flex-col items-center justify-center">
-      <div class="text-center max-w-xl mb-8">
-        <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 mb-4">
-          🔒 100% Client-Side & Conforme RGPD
-        </span>
-        <h2 class="text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight sm:text-4xl mb-3">
-          Bibliothèque de cartes Anki & Révision
-        </h2>
-        <p class="text-slate-600 dark:text-slate-300 text-base leading-relaxed">
-          Ouvrez vos fichiers <code class="bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 rounded text-sm font-semibold">.apkg</code>. Vos dossiers sont enregistrés dans votre session, navigables en arborescence et révisables style Quizlet !
-        </p>
+  <!-- ======================================================================
+       CORPS PRINCIPAL : SIDEBAR PAQUETS (Drawer mobile / Fixe desktop) + CARTES
+       ====================================================================== -->
+  <div class="flex-1 flex min-h-0 relative overflow-hidden">
+
+    <!-- Overlay sombre mobile quand le tiroir est ouvert -->
+    <div id="mobile-drawer-overlay" class="hidden fixed inset-0 bg-slate-950/50 backdrop-blur-[2px] z-40 lg:hidden"></div>
+
+    <!-- SIDEBAR / TIROIR DES PAQUETS -->
+    <aside id="app-sidebar" class="fixed lg:static inset-y-0 left-0 z-50 lg:z-10 w-[84vw] max-w-xs lg:w-80 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transform -translate-x-full lg:translate-x-0 shadow-2xl lg:shadow-none">
+
+      <!-- En-tête du tiroir (mobile) -->
+      <div class="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between lg:hidden shrink-0">
+        <div class="flex items-center gap-2">
+          <div class="w-7 h-7 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white font-black text-sm">A</div>
+          <span class="font-bold text-sm text-slate-900 dark:text-white">Mes Paquets</span>
+        </div>
+        <button id="btn-close-drawer" type="button" class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer" aria-label="Fermer">✕</button>
       </div>
 
-      <!-- Zone Drag & Drop -->
-      <div id="drop-zone" class="w-full max-w-lg border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500 dark:hover:border-blue-400 bg-white dark:bg-slate-800/60 rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 shadow-sm hover:shadow-md">
-        <div class="w-16 h-16 mx-auto mb-4 rounded-full bg-blue-50 dark:bg-blue-900/30 flex items-center justify-center text-blue-600 dark:text-blue-400 text-2xl">
-          📥
-        </div>
-        <p class="text-slate-800 dark:text-slate-200 font-semibold text-lg mb-1">
-          Glissez-déposez votre fichier .apkg ici
-        </p>
-        <p class="text-sm text-slate-500 dark:text-slate-400 mb-5">
-          ou cliquez pour parcourir vos dossiers
-        </p>
-        <div class="flex flex-wrap items-center justify-center gap-3">
-          <label for="file-input" class="inline-flex items-center justify-center px-5 py-2.5 rounded-xl font-medium text-sm text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-sm cursor-pointer">
-            📁 Sélectionner un paquet .apkg
+      <!-- Actions rapides d'import / chargement -->
+      <div class="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2 shrink-0">
+        <div class="grid grid-cols-2 gap-2">
+          <label for="file-input" class="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-sm cursor-pointer">
+            <span>📁</span>
+            <span>Importer .apkg</span>
           </label>
-          <button id="load-vocab-btn" type="button" class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-medium text-sm text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 transition-colors shadow-sm cursor-pointer">
-            🇬🇧 Vocabulaire Anglais (206 cartes)
-          </button>
-          <button id="load-demo-btn" type="button" class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-medium text-sm text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600 transition-colors shadow-sm cursor-pointer">
-            ✨ Démo Web
+          <button id="btn-load-vocab-sidebar" type="button" class="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 transition-colors cursor-pointer">
+            <span>🇬🇧</span>
+            <span>Vocab Anglais</span>
           </button>
         </div>
         <input type="file" id="file-input" accept=".apkg" class="hidden">
       </div>
-    </section>
 
-    <!-- 2. ÉCRAN APPLICATION (Après chargement) -->
-    <section id="main-app-section" class="hidden flex-1 flex flex-col">
-
-      <!-- Barre d'onglets -->
-      <nav class="flex space-x-6 border-b border-slate-200 dark:border-slate-700 mb-6">
-        <button id="tab-study" class="pb-3 text-sm font-semibold text-blue-600 dark:text-blue-400 border-b-2 border-blue-600 dark:border-blue-400 flex items-center gap-2">
-          🗂️ Mode Révision
-        </button>
-        <button id="tab-explorer" class="pb-3 text-sm font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 flex items-center gap-2">
-          🔍 Explorateur de cartes
-        </button>
-        <button id="tab-stats" class="pb-3 text-sm font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 flex items-center gap-2">
-          📊 Statistiques & Analytics
-        </button>
-      </nav>
-
-      <!-- PANNEAU BIBLIOTHÈQUE & ARBORESCENCE (+/-) -->
-      <div class="grid grid-cols-1 lg:grid-cols-4 gap-6 flex-1 items-start">
-        
-        <!-- SIDEBAR BIBLIOTHÈQUE DE DOSSIERS ET PAQUETS -->
-        <aside id="library-sidebar" class="lg:col-span-1 bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-4">
-          <div class="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3">
-            <h3 class="font-bold text-sm text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
-              📂 Mes Paquets
-            </h3>
-            <span class="text-xs text-slate-400" id="tree-total-cards">0 cartes</span>
+      <!-- Arborescence des sous-paquets du fichier actif -->
+      <div class="flex-1 overflow-y-auto custom-scrollbar p-3 space-y-4">
+        <div>
+          <div class="flex items-center justify-between px-1 mb-2">
+            <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Chapitres / Sous-paquets</h2>
+            <span id="sidebar-total-cards" class="text-[11px] font-mono text-slate-400">0</span>
           </div>
-
-          <!-- Arborescence hiérarchique avec boutons + / - -->
-          <div id="deck-tree-container" class="space-y-1 overflow-y-auto max-h-[500px] pr-1">
-            <!-- Arborescence générée dynamiquement en JS -->
+          <div id="deck-tree-container" class="space-y-1">
+            <p class="text-xs text-slate-400 italic px-2 py-3">Aucun paquet chargé.</p>
           </div>
+        </div>
 
-          <!-- Section fichiers sauvegardés en IndexedDB -->
-          <div class="pt-3 border-t border-slate-200 dark:border-slate-700">
-            <div class="flex items-center justify-between mb-2">
-              <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Dossiers sauvegardés</span>
-              <button id="clear-library-btn" class="text-[11px] text-red-500 hover:underline">Vider tout</button>
-            </div>
-            <div id="saved-packages-list" class="space-y-1 text-xs">
-              <!-- Liste IndexedDB -->
-            </div>
+        <!-- Bibliothèque des fichiers .apkg enregistrés -->
+        <div class="pt-3 border-t border-slate-200 dark:border-slate-800">
+          <div class="flex items-center justify-between px-1 mb-2">
+            <h2 class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Bibliothèque locale</h2>
+            <button id="btn-clear-library" type="button" class="hidden text-[11px] text-red-500 hover:underline font-medium cursor-pointer">Vider</button>
           </div>
-        </aside>
-
-        <!-- ZONE DE CONTENU PRINCIPALE (RÉVISION / EXPLORATEUR / STATS) -->
-        <div class="lg:col-span-3 flex-1 flex flex-col w-full">
-
-          <!-- VUE 1 : MODE RÉVISION (FLASHCARDS) -->
-          <div id="view-study" class="flex-1 flex flex-col w-full">
-
-            <!-- Barre de contrôle supérieure -->
-            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div>
-                <h2 id="current-deck-name" class="font-bold text-xl text-slate-900 dark:text-white">Paquet</h2>
-                <div id="card-tags" class="flex flex-wrap gap-1.5 mt-1"></div>
-              </div>
-              <div class="flex items-center space-x-2 sm:space-x-3">
-                <!-- Bouton Lancement Mode Apprentissage Quizlet -->
-                <button id="open-learn-btn" class="px-3 py-1 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white rounded-lg text-xs font-bold shadow-sm transition-all flex items-center gap-1.5 cursor-pointer" title="Apprendre ce paquet en style Quizlet dans une nouvelle fenêtre">
-                  <span>🚀 Mode Apprentissage</span>
-                </button>
-
-                <button id="shuffle-btn" title="Mélanger les cartes" class="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 text-sm font-medium transition-colors">
-                  🔀 Mélanger
-                </button>
-                <span id="card-counter" class="text-sm font-mono font-semibold px-2.5 py-1 bg-slate-200 dark:bg-slate-800 rounded-lg text-slate-700 dark:text-slate-300">
-                  0 / 0
-                </span>
-              </div>
-            </div>
-
-            <!-- Barre de progression -->
-            <div class="w-full bg-slate-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden mb-6">
-              <div id="card-progress-bar" class="bg-blue-600 h-full w-0 transition-all duration-300"></div>
-            </div>
-
-            <!-- CARTE FLASHCARD -->
-            <div class="bg-white dark:bg-slate-800 rounded-2xl shadow-lg border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col flex-1 relative">
-
-              <div id="card-container" class="p-8 sm:p-10 flex-1 flex flex-col">
-                <!-- RECTO (Question) -->
-                <div id="card-front" class="text-xl sm:text-2xl text-center leading-relaxed font-medium text-slate-800 dark:text-slate-100 my-auto">
-                  <!-- Rendu dynamique -->
-                </div>
-
-                <!-- VERSO (Réponse masquée au début) -->
-                <div id="card-answer-section" class="hidden mt-6 pt-6 border-t border-slate-200 dark:border-slate-700 animate-fade-in">
-                  <div id="card-back" class="text-lg sm:text-xl text-center leading-relaxed text-slate-700 dark:text-slate-200">
-                    <!-- Rendu dynamique -->
-                  </div>
-                </div>
-              </div>
-
-              <!-- BARRE D'ACTIONS INFERIEURE -->
-              <div class="bg-slate-50 dark:bg-slate-800 p-4 border-t border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row items-center justify-between gap-4">
-                
-                <!-- Navigation précédente/suivante -->
-                <div class="flex items-center space-x-2">
-                  <button id="prev-card-btn" class="px-3 py-2 text-sm font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors">
-                    ← Précédente
-                  </button>
-                  <button id="next-card-btn" class="px-3 py-2 text-sm font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors">
-                    Suivante →
-                  </button>
-                </div>
-
-                <!-- Bouton Afficher la Réponse (État initial) -->
-                <button id="show-answer-btn" class="w-full sm:w-auto px-8 py-3 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-md shadow-blue-500/20 active:scale-98 transition-all flex items-center justify-center gap-2">
-                  <span>Afficher la réponse</span>
-                  <kbd class="hidden sm:inline-block px-2 py-0.5 text-xs bg-blue-800/40 rounded border border-blue-400/30">Espace</kbd>
-                </button>
-
-                <!-- Boutons d'Évaluation SRS (Après affichage de la réponse) -->
-                <div id="rating-buttons-section" class="hidden w-full sm:w-auto grid grid-cols-4 gap-2">
-                  <button class="rating-btn rating-1 px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-red-100 hover:bg-red-200 text-red-700 dark:bg-red-900/40 dark:text-red-300 transition-colors">
-                    À revoir <span class="block text-[10px] opacity-70">(1)</span>
-                  </button>
-                  <button class="rating-btn rating-2 px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300 transition-colors">
-                    Difficile <span class="block text-[10px] opacity-70">(2)</span>
-                  </button>
-                  <button class="rating-btn rating-3 px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 transition-colors">
-                    Correct <span class="block text-[10px] opacity-70">(3)</span>
-                  </button>
-                  <button class="rating-btn rating-4 px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300 transition-colors">
-                    Facile <span class="block text-[10px] opacity-70">(4)</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
+          <div id="saved-packages-list" class="space-y-1.5">
+            <p class="text-xs text-slate-400 italic px-2">Aucun fichier enregistré.</p>
           </div>
-
-          <!-- VUE 2 : EXPLORATEUR DE CARTES -->
-          <div id="view-explorer" class="hidden flex-1 flex flex-col">
-            <div class="flex items-center justify-between mb-4">
-              <input type="text" id="search-input" placeholder="🔍 Rechercher dans les cartes ou les tags..." class="w-full max-w-md bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
-              <span id="explorer-card-count" class="text-xs text-slate-500 font-medium"></span>
-            </div>
-
-            <div class="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
-              <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse">
-                  <thead>
-                    <tr class="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold uppercase tracking-wider border-b border-slate-200 dark:border-slate-700">
-                      <th class="py-3 px-3 w-10">#</th>
-                      <th class="py-3 px-4">Recto (Question)</th>
-                      <th class="py-3 px-4">Verso (Réponse)</th>
-                      <th class="py-3 px-4 w-32">Tags</th>
-                    </tr>
-                  </thead>
-                  <tbody id="cards-table-body" class="divide-y divide-slate-200 dark:divide-slate-700">
-                    <!-- Rendu dynamique -->
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          <!-- VUE 3 : STATISTIQUES & ANALYTICS -->
-          <div id="view-stats" class="hidden flex-1 flex flex-col w-full space-y-6">
-            
-            <!-- Cartes Synthèse -->
-            <div>
-              <h3 class="text-lg font-bold text-slate-900 dark:text-white mb-3 flex items-center gap-2">
-                🏆 Tableau de Bord d'Apprentissage
-              </h3>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div class="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm text-center">
-                  <div class="text-2xl mb-1">🔥</div>
-                  <span class="text-2xl font-black text-amber-500" id="dash-streak">0 jour</span>
-                  <p class="text-xs text-slate-500 font-semibold uppercase mt-1">Série Actuelle</p>
-                </div>
-                <div class="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm text-center">
-                  <div class="text-2xl mb-1">🎯</div>
-                  <span class="text-2xl font-black text-emerald-600 dark:text-emerald-400" id="dash-accuracy">100%</span>
-                  <p class="text-xs text-slate-500 font-semibold uppercase mt-1">Taux de Précision Global</p>
-                </div>
-                <div class="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm text-center">
-                  <div class="text-2xl mb-1">🃏</div>
-                  <span class="text-2xl font-black text-blue-600 dark:text-blue-400" id="dash-total-cards">0</span>
-                  <p class="text-xs text-slate-500 font-semibold uppercase mt-1">Total Fiches en Bibliothèque</p>
-                </div>
-              </div>
-            </div>
-
-            <!-- STATISTIQUES PAR PAQUET RACINE (DÉBUT DE BRANCHE) -->
-            <div class="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm">
-              <div class="flex items-center justify-between mb-4">
-                <h4 class="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                  📁 Statistiques par Paquet Principal (Début de branche)
-                </h4>
-                <span class="text-xs text-slate-500 font-mono" id="root-decks-count">0 paquet(s) racine</span>
-              </div>
-
-              <div id="root-decks-stats-container" class="space-y-4">
-                <!-- Cartes générées dynamiquement en JS pour chaque paquet racine -->
-              </div>
-            </div>
-
-            <!-- CALENDRIER DE RÉTENTION (HEATMAP) -->
-            <div class="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm">
-              <div class="flex items-center justify-between mb-4">
-                <h4 class="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                  📅 Calendrier de Rétention & Assiduité (60 derniers jours)
-                </h4>
-                <span class="text-xs text-slate-500" id="heatmap-total-reviews">0 révision(s) au total</span>
-              </div>
-              
-              <div id="retention-heatmap" class="grid grid-cols-10 sm:grid-cols-15 md:grid-cols-20 gap-1.5 justify-center py-2">
-                <!-- Cases générées dynamiquement en JS -->
-              </div>
-
-              <div class="flex items-center justify-end space-x-2 mt-4 text-xs text-slate-500">
-                <span>Moins actif</span>
-                <div class="w-3 h-3 rounded-sm bg-slate-100 dark:bg-slate-700"></div>
-                <div class="w-3 h-3 rounded-sm bg-emerald-200 dark:bg-emerald-900/60"></div>
-                <div class="w-3 h-3 rounded-sm bg-emerald-400 dark:bg-emerald-700"></div>
-                <div class="w-3 h-3 rounded-sm bg-emerald-600 dark:bg-emerald-500"></div>
-                <span>Plus actif</span>
-              </div>
-            </div>
-
-            <!-- GRAPHIQUES INTERACTIFS (Chart.js) -->
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <!-- Graphique 1 : Distribution des Réponses -->
-              <div class="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col">
-                <h4 class="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase tracking-wider mb-4 text-center">
-                  📊 Répartition des Évaluations (SRS)
-                </h4>
-                <div class="w-full h-64 flex items-center justify-center">
-                  <canvas id="chart-ratings"></canvas>
-                </div>
-              </div>
-
-              <!-- Graphique 2 : Activité Hebdomadaire -->
-              <div class="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col">
-                <h4 class="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase tracking-wider mb-4 text-center">
-                  📈 Révisions Quotidiennes (7 Derniers Jours)
-                </h4>
-                <div class="w-full h-64 flex items-center justify-center">
-                  <canvas id="chart-activity"></canvas>
-                </div>
-              </div>
-            </div>
-
-            <!-- Métriques Métier du Paquet -->
-            <div class="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm">
-              <h4 class="font-bold text-sm text-slate-800 dark:text-slate-200 uppercase tracking-wider mb-4">
-                📦 Composition du Paquet Actuel
-              </h4>
-              <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 text-center mb-6">
-                <div class="p-3 bg-slate-50 dark:bg-slate-800 rounded-xl">
-                  <span class="text-xl font-bold text-blue-600 dark:text-blue-400" id="stat-deck-count">0</span>
-                  <p class="text-xs text-slate-500 mt-0.5">Paquet(s)</p>
-                </div>
-                <div class="p-3 bg-slate-50 dark:bg-slate-800 rounded-xl">
-                  <span class="text-xl font-bold text-indigo-600 dark:text-indigo-400" id="stat-card-count">0</span>
-                  <p class="text-xs text-slate-500 mt-0.5">Cartes</p>
-                </div>
-                <div class="p-3 bg-slate-50 dark:bg-slate-800 rounded-xl">
-                  <span class="text-xl font-bold text-purple-600 dark:text-purple-400" id="stat-note-count">0</span>
-                  <p class="text-xs text-slate-500 mt-0.5">Notes</p>
-                </div>
-                <div class="p-3 bg-slate-50 dark:bg-slate-800 rounded-xl">
-                  <span class="text-xl font-bold text-emerald-600 dark:text-emerald-400" id="stat-media-count">0</span>
-                  <p class="text-xs text-slate-500 mt-0.5">Fichiers Médias</p>
-                </div>
-              </div>
-
-              <h5 class="font-semibold text-xs text-slate-500 uppercase tracking-wider mb-2">Tags du paquet</h5>
-              <div id="stat-tags-container" class="flex flex-wrap gap-2">
-                <!-- Rendu dynamique -->
-              </div>
-            </div>
-
-          </div>
-
         </div>
       </div>
+    </aside>
 
-    </section>
+    <!-- ====================================================================
+         ZONE PRINCIPALE : ACCUEIL OU RÉVISION DES CARTES
+         ==================================================================== -->
+    <main id="drop-zone" class="flex-1 flex flex-col min-w-0 min-h-0 relative overflow-hidden">
 
-  </main>
+      <!-- 1. ÉCRAN D'ACCUEIL (quand aucun paquet n'est chargé) -->
+      <section id="welcome-view" class="flex-1 flex flex-col items-center justify-center p-5 sm:p-8 text-center overflow-y-auto">
+        <div class="w-full max-w-md space-y-6 animate-pop">
+          <div class="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white text-3xl font-black shadow-lg shadow-blue-500/25">
+            A
+          </div>
 
-  <!-- Modal Configuration Firebase (affichée si js/firebase_config.js n'est pas encore rempli) -->
-  <div id="firebase-config-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl max-w-lg w-full p-6 space-y-4">
-      <div class="flex items-center justify-between">
-        <h3 class="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
-          ☁️ Configurer la synchronisation Firebase
-        </h3>
-        <button id="btn-close-firebase-modal" type="button" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg font-bold px-2">✕</button>
-      </div>
-      <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-        Pour synchroniser votre progression entre PC et téléphone, collez l'objet JSON <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">firebaseConfig</code> de votre projet Firebase ci-dessous (ou renseignez-le directement dans <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">js/firebase_config.js</code>). Voir <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">FIREBASE_SETUP.md</code> pour le guide en 3 minutes.
-      </p>
-      <textarea id="firebase-config-input" rows="7" placeholder='{"apiKey": "...", "authDomain": "...", "projectId": "...", "appId": "..."}' class="w-full p-3 text-xs font-mono rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"></textarea>
-      <div class="flex items-center justify-end gap-2">
-        <button id="btn-cancel-firebase-modal" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700">Annuler</button>
-        <button id="btn-save-firebase-config" type="button" class="px-4 py-2 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-sm">Enregistrer & Connecter</button>
-      </div>
-    </div>
+          <div class="space-y-2">
+            <h2 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+              Révise tes cartes simplement
+            </h2>
+            <p class="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              <strong>Je sais</strong> ou <strong>Je ne sais pas</strong> : tant qu'une carte n'est pas connue, elle reste dans le paquet jusqu'à ce que tu la maîtrises.
+            </p>
+          </div>
+
+          <div class="bg-white dark:bg-slate-900 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-6 space-y-3 shadow-sm">
+            <button id="btn-load-vocab-hero" type="button" class="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer">
+              <span>🇬🇧</span>
+              <span>Vocabulaire Anglais (206 cartes)</span>
+            </button>
+
+            <label for="file-input" class="w-full py-3 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer">
+              <span>📥</span>
+              <span>Importer un fichier .apkg</span>
+            </label>
+
+            <p class="text-xs text-slate-400 pt-1">
+              Glisse aussi n'importe quel fichier <code class="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">.apkg</code> ici
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. ÉCRAN D'ÉTUDE DES CARTES (Style Quizlet) -->
+      <section id="study-view" class="hidden flex-1 flex flex-col min-h-0 max-w-2xl w-full mx-auto px-3 sm:px-6 pt-3 sm:pt-5">
+
+        <!-- Compteurs compacts : Tour / À revoir / Connues -->
+        <div class="flex items-center justify-between gap-2 mb-3 shrink-0">
+          <div class="flex items-center gap-1.5">
+            <span id="badge-round" class="text-[11px] sm:text-xs font-bold px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70">
+              Tour 1
+            </span>
+            <span id="badge-step" class="text-xs font-mono font-semibold text-slate-500 dark:text-slate-400">
+              1 / 10
+            </span>
+          </div>
+
+          <div class="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold">
+            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60" title="Cartes qui restent dans le paquet">
+              <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
+              <span id="counter-unknown">0</span>
+              <span class="hidden sm:inline font-semibold">à revoir</span>
+            </span>
+            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60" title="Cartes déjà connues">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              <span id="counter-known">0</span>
+              <span>/</span>
+              <span id="counter-total">0</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- ZONE CENTRALE : FLASHCARD 3D -->
+        <div id="stage-card" class="flex-1 flex flex-col justify-center items-center min-h-0 py-1">
+          <div id="flashcard-scene" class="flashcard-scene">
+            <div id="flashcard-swipe-wrap" class="flashcard-swipe-wrap">
+              <!-- Tampons de swipe mobile -->
+              <div id="stamp-know" class="swipe-stamp swipe-stamp-know">✓ Je sais</div>
+              <div id="stamp-dont-know" class="swipe-stamp swipe-stamp-dont-know">✕ À revoir</div>
+
+              <div id="flashcard-inner" class="flashcard-inner">
+                <!-- RECTO -->
+                <div class="flashcard-face flashcard-front">
+                  <div class="px-5 pt-4 pb-1 flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 shrink-0">
+                    <span id="label-front">Question</span>
+                    <span class="font-normal normal-case opacity-75">Toucher pour retourner</span>
+                  </div>
+                  <div class="flex-1 overflow-y-auto custom-scrollbar px-5 sm:px-8 py-4 flex items-center justify-center text-center">
+                    <div id="card-front-content" class="flashcard-content"></div>
+                  </div>
+                  <div class="h-4 shrink-0"></div>
+                </div>
+
+                <!-- VERSO -->
+                <div class="flashcard-face flashcard-back">
+                  <div class="px-5 pt-4 pb-1 flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 shrink-0">
+                    <span id="label-back">Réponse</span>
+                    <span class="font-normal normal-case text-slate-400">Je sais ou Je ne sais pas ?</span>
+                  </div>
+                  <div class="flex-1 overflow-y-auto custom-scrollbar px-5 sm:px-8 py-4 flex items-center justify-center text-center">
+                    <div id="card-back-content" class="flashcard-content"></div>
+                  </div>
+                  <div class="h-4 shrink-0"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ÉCRAN DE FIN DE TOUR (quand il reste des cartes "À revoir") -->
+        <div id="stage-round-summary" class="hidden flex-1 flex flex-col justify-center items-center py-4 animate-pop">
+          <div class="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl p-6 sm:p-8 text-center space-y-5">
+            <div class="text-4xl">🎯</div>
+            <div>
+              <h2 class="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white" id="summary-title">Fin du tour 1</h2>
+              <p class="text-sm text-slate-500 dark:text-slate-400 mt-1" id="summary-subtitle">
+                On garde uniquement les cartes que tu ne savais pas.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60">
+                <div class="text-2xl font-black text-emerald-600 dark:text-emerald-400" id="summary-known">0</div>
+                <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-300 mt-0.5">Connues</div>
+              </div>
+              <div class="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60">
+                <div class="text-2xl font-black text-amber-600 dark:text-amber-400" id="summary-unknown">0</div>
+                <div class="text-xs font-semibold text-amber-700 dark:text-amber-300 mt-0.5">À revoir</div>
+              </div>
+            </div>
+
+            <button id="btn-next-round" type="button" class="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-sm sm:text-base shadow-lg transition-all cursor-pointer">
+              Réviser les cartes à revoir →
+            </button>
+          </div>
+        </div>
+
+        <!-- ÉCRAN DE VICTOIRE (100% du paquet connu !) -->
+        <div id="stage-victory" class="hidden flex-1 flex flex-col justify-center items-center py-4 animate-pop">
+          <div class="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl border border-emerald-300 dark:border-emerald-800 shadow-xl p-6 sm:p-8 text-center space-y-5">
+            <div class="text-5xl">🏆</div>
+            <div>
+              <h2 class="text-2xl font-black text-slate-900 dark:text-white">Paquet maîtrisé !</h2>
+              <p class="text-sm text-emerald-600 dark:text-emerald-400 font-semibold mt-1" id="victory-subtitle">
+                Toutes les cartes sont connues !
+              </p>
+            </div>
+
+            <div class="flex flex-col gap-2.5 pt-1">
+              <button id="btn-next-deck" type="button" class="hidden w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold text-sm shadow-md transition-all cursor-pointer">
+                Paquet suivant →
+              </button>
+              <button id="btn-restart-deck" type="button" class="w-full py-3 px-5 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-sm transition-colors cursor-pointer">
+                🔄 Recommencer ce paquet
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- BARRE D'ACTION DU BAS (Je ne sais pas / Je sais + mini outils) -->
+        <div id="study-controls" class="shrink-0 pt-3 pb-2 safe-bottom space-y-2.5">
+          <!-- Boutons principaux : Retourner OU (Je ne sais pas / Je sais) -->
+          <div id="controls-flip-row" class="w-full">
+            <button id="btn-flip" type="button" class="w-full py-3.5 sm:py-4 px-6 rounded-2xl bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-white dark:text-slate-900 font-bold text-sm sm:text-base shadow-md active:scale-[0.99] transition-all cursor-pointer">
+              Afficher la réponse
+            </button>
+          </div>
+
+          <div id="controls-answer-row" class="hidden grid grid-cols-2 gap-3">
+            <button id="btn-dont-know" type="button" class="py-3.5 sm:py-4 px-4 rounded-2xl bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 border-2 border-amber-400 dark:border-amber-600 text-amber-800 dark:text-amber-200 font-extrabold text-sm sm:text-base shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer">
+              <span>✕</span>
+              <span>Je ne sais pas</span>
+            </button>
+
+            <button id="btn-know" type="button" class="py-3.5 sm:py-4 px-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border-2 border-emerald-500 dark:border-emerald-600 text-emerald-800 dark:text-emerald-200 font-extrabold text-sm sm:text-base shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer">
+              <span>✓</span>
+              <span>Je sais</span>
+            </button>
+          </div>
+
+          <!-- Mini barre utilitaire discrète : Annuler / Inverser / Mélanger / Réinitialiser -->
+          <div class="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
+            <button id="btn-undo" type="button" class="disabled:opacity-35 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer" disabled title="Annuler la dernière réponse (Z)">
+              <span>↩</span>
+              <span>Annuler</span>
+            </button>
+
+            <div class="flex items-center gap-1">
+              <button id="btn-swap-sides" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer" title="Inverser Recto / Verso">
+                <span>⇄</span>
+                <span id="swap-label">Inverser</span>
+              </button>
+              <button id="btn-shuffle" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer" title="Mélanger les cartes restantes">
+                <span>🔀</span>
+                <span class="hidden sm:inline">Mélanger</span>
+              </button>
+              <button id="btn-reset-progress" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-red-500 transition-colors cursor-pointer" title="Réinitialiser la progression de ce paquet">
+                <span>🔄</span>
+                <span class="hidden sm:inline">Reset</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+      </section>
+    </main>
   </div>
 
   <!-- Notification Toast -->
-  <div id="status-toast" class="hidden opacity-0"></div>
+  <div id="status-toast" class="hidden opacity-0 pointer-events-none"></div>
 
-  <!-- Pied de page -->
-  <footer class="border-t border-slate-200 dark:border-slate-800 py-4 text-center text-xs text-slate-400">
-    Lecteur Anki Web Anatole • Conçu avec IndexedDB, JSZip, sql.js (WebAssembly) & Tailwind CSS
-  </footer>
-
-  <!-- Scripts d'application -->
+  <!-- Scripts Application -->
   <script src="js/anki_parser.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/app.js?v=2"></script>
 </body>
 </html>

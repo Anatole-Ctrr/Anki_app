@@ -1,291 +1,318 @@
 /**
- * Contrôleur de l'application Web Anki.
- * Gère l'interface utilisateur, la navigation, les raccourcis clavier,
- * la bibliothèque IndexedDB, l'arborescence (+/-), le marquage ⭐ (Quizlet Mode),
- * le chronomètre, les statistiques avancées et la ludification (gamification).
+ * Contrôleur principal d'Anki Cards — Apprentissage style Quizlet.
+ *
+ * Algorithme :
+ * - Deux réponses : "Je sais" (la carte sort du paquet) ou "Je ne sais pas" (elle reste dans le paquet).
+ * - À la fin de chaque passage (tour), seules les cartes non connues reviennent, jusqu'à 100 % de maîtrise.
+ * - Progression enregistrée dans IndexedDB + synchronisée en temps réel via Firebase Firestore.
  */
-
-class StatsTracker {
-  constructor() {
-    this.STORAGE_KEY = "anki_web_stats_v1";
-    this.data = this.load();
-  }
-
-  load() {
-    const raw = localStorage.getItem(this.STORAGE_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed.cardRatings) parsed.cardRatings = {};
-        return parsed;
-      } catch (e) {}
-    }
-    return {
-      streak: 0,
-      lastActiveDate: null,
-      ratings: { 1: 0, 2: 0, 3: 0, 4: 0 },
-      cardRatings: {},
-      dailyActivity: {},
-    };
-  }
-
-  save() {
-    this.data.updatedAt = Date.now();
-    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.data));
-  }
-
-  replaceData(newData) {
-    if (!newData || typeof newData !== "object") return;
-    this.data = {
-      streak: newData.streak || 0,
-      lastActiveDate: newData.lastActiveDate || null,
-      ratings: newData.ratings || { 1: 0, 2: 0, 3: 0, 4: 0 },
-      cardRatings: newData.cardRatings || {},
-      dailyActivity: newData.dailyActivity || {},
-      updatedAt: newData.updatedAt || Date.now(),
-    };
-    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.data));
-  }
-
-  recordReview(rating, cardId = null) {
-    const today = new Date().toISOString().split("T")[0];
-
-    // 1. Gestion de la Série Quotidienne (Streak)
-    if (!this.data.lastActiveDate) {
-      this.data.streak = 1;
-    } else if (this.data.lastActiveDate !== today) {
-      const yesterdayDate = new Date(Date.now() - 86400000);
-      const yesterday = yesterdayDate.toISOString().split("T")[0];
-      if (this.data.lastActiveDate === yesterday) {
-        this.data.streak += 1;
-      } else {
-        this.data.streak = 1;
-      }
-    }
-    this.data.lastActiveDate = today;
-
-    // 2. Comptage global des évaluations SRS
-    if (!this.data.ratings) this.data.ratings = { 1: 0, 2: 0, 3: 0, 4: 0 };
-    this.data.ratings[rating] = (this.data.ratings[rating] || 0) + 1;
-
-    // 3. Suivi individuel de la carte (ID)
-    if (cardId !== null && cardId !== undefined) {
-      if (!this.data.cardRatings) this.data.cardRatings = {};
-      this.data.cardRatings[cardId] = rating;
-    }
-
-    // 4. Activité Quotidienne
-    if (!this.data.dailyActivity) this.data.dailyActivity = {};
-    this.data.dailyActivity[today] = (this.data.dailyActivity[today] || 0) + 1;
-
-    this.save();
-    return { streak: this.data.streak };
-  }
-
-  getAccuracyRate() {
-    const total = (this.data.ratings[1] || 0) + (this.data.ratings[2] || 0) + (this.data.ratings[3] || 0) + (this.data.ratings[4] || 0);
-    if (total === 0) return 100;
-    const success = (this.data.ratings[3] || 0) + (this.data.ratings[4] || 0);
-    return Math.round((success / total) * 100);
-  }
-}
 
 document.addEventListener("DOMContentLoaded", async () => {
   const parser = new AnkiParser();
-  const statsTracker = new StatsTracker();
   const libraryStore = new LibraryStore();
   const learnStore = new LearnStore();
   const cloudSync = typeof CloudSyncManager !== "undefined" ? new CloudSyncManager() : null;
 
-  // Pré-chargement silencieux en arrière-plan du moteur SQLite WebAssembly (accélère le premier import)
-  parser.initSql().catch((err) => {
-    console.warn("Pré-chargement SQLite Wasm :", err);
-  });
+  // Pré-chargement silencieux de SQLite Wasm
+  parser.initSql().catch((err) => console.warn("Pré-chargement SQLite Wasm :", err));
 
-  // Éléments DOM principaux
-  const dropZone = document.getElementById("drop-zone");
+  // --- Éléments DOM ---
   const fileInput = document.getElementById("file-input");
-  const loadDemoBtn = document.getElementById("load-demo-btn");
-  const loadVocabBtn = document.getElementById("load-vocab-btn");
-  const uploadSection = document.getElementById("upload-section");
-  const mainAppSection = document.getElementById("main-app-section");
+  const dropZone = document.getElementById("drop-zone");
   const statusToast = document.getElementById("status-toast");
 
-  // Header Gamification Elements
-  const gamificationHeader = document.getElementById("gamification-header");
-  const userStreakEl = document.getElementById("user-streak");
+  // Header & Drawer
+  const headerDeckTitle = document.getElementById("header-deck-title");
+  const headerDeckSubtitle = document.getElementById("header-deck-subtitle");
+  const globalProgressBar = document.getElementById("global-progress-bar");
+  const btnOpenDrawer = document.getElementById("btn-open-drawer");
+  const btnCloseDrawer = document.getElementById("btn-close-drawer");
+  const mobileOverlay = document.getElementById("mobile-drawer-overlay");
+  const appSidebar = document.getElementById("app-sidebar");
 
-  // Sélecteurs d'onglets
-  const tabStudy = document.getElementById("tab-study");
-  const tabExplorer = document.getElementById("tab-explorer");
-  const tabStats = document.getElementById("tab-stats");
-  const viewStudy = document.getElementById("view-study");
-  const viewExplorer = document.getElementById("view-explorer");
-  const viewStats = document.getElementById("view-stats");
-
-  // Paquets & Arborescence
-  const currentDeckNameEl = document.getElementById("current-deck-name");
+  // Sidebar
   const deckTreeContainer = document.getElementById("deck-tree-container");
-  const treeTotalCardsEl = document.getElementById("tree-total-cards");
-  const clearLibraryBtn = document.getElementById("clear-library-btn");
+  const sidebarTotalCards = document.getElementById("sidebar-total-cards");
+  const savedPackagesList = document.getElementById("saved-packages-list");
+  const btnClearLibrary = document.getElementById("btn-clear-library");
+  const btnLoadVocabSidebar = document.getElementById("btn-load-vocab-sidebar");
+  const btnLoadVocabHero = document.getElementById("btn-load-vocab-hero");
 
-  // Mode Révision & Chronomètre
-  const cardContainer = document.getElementById("card-container");
-  const cardFrontEl = document.getElementById("card-front");
-  const cardBackEl = document.getElementById("card-back");
-  const cardAnswerSection = document.getElementById("card-answer-section");
-  const showAnswerBtn = document.getElementById("show-answer-btn");
-  const ratingButtonsSection = document.getElementById("rating-buttons-section");
-  const cardCounterEl = document.getElementById("card-counter");
-  const cardProgressBar = document.getElementById("card-progress-bar");
-  const prevCardBtn = document.getElementById("prev-card-btn");
-  const nextCardBtn = document.getElementById("next-card-btn");
-  const shuffleBtn = document.getElementById("shuffle-btn");
-  const cardTagsEl = document.getElementById("card-tags");
-  const openLearnBtn = document.getElementById("open-learn-btn");
+  // Views & Stages
+  const welcomeView = document.getElementById("welcome-view");
+  const studyView = document.getElementById("study-view");
+  const stageCard = document.getElementById("stage-card");
+  const stageRoundSummary = document.getElementById("stage-round-summary");
+  const stageVictory = document.getElementById("stage-victory");
+  const studyControls = document.getElementById("study-controls");
 
-  // Dashboard Stats Elements
-  const dashStreak = document.getElementById("dash-streak");
-  const dashAccuracy = document.getElementById("dash-accuracy");
-  const dashTotalCards = document.getElementById("dash-total-cards");
+  // Counters
+  const badgeRound = document.getElementById("badge-round");
+  const badgeStep = document.getElementById("badge-step");
+  const counterUnknown = document.getElementById("counter-unknown");
+  const counterKnown = document.getElementById("counter-known");
+  const counterTotal = document.getElementById("counter-total");
 
-  // Explorateur
-  const searchInput = document.getElementById("search-input");
-  const cardsTableBody = document.getElementById("cards-table-body");
-  const explorerCardCount = document.getElementById("explorer-card-count");
+  // Flashcard 3D
+  const flashcardScene = document.getElementById("flashcard-scene");
+  const flashcardSwipeWrap = document.getElementById("flashcard-swipe-wrap");
+  const flashcardInner = document.getElementById("flashcard-inner");
+  const stampKnow = document.getElementById("stamp-know");
+  const stampDontKnow = document.getElementById("stamp-dont-know");
+  const labelFront = document.getElementById("label-front");
+  const labelBack = document.getElementById("label-back");
+  const cardFrontContent = document.getElementById("card-front-content");
+  const cardBackContent = document.getElementById("card-back-content");
 
-  // Metrics Paquet
-  const statDeckCount = document.getElementById("stat-deck-count");
-  const statCardCount = document.getElementById("stat-card-count");
-  const statNoteCount = document.getElementById("stat-note-count");
-  const statMediaCount = document.getElementById("stat-media-count");
-  const statTagsContainer = document.getElementById("stat-tags-container");
+  // Study Controls
+  const controlsFlipRow = document.getElementById("controls-flip-row");
+  const controlsAnswerRow = document.getElementById("controls-answer-row");
+  const btnFlip = document.getElementById("btn-flip");
+  const btnDontKnow = document.getElementById("btn-dont-know");
+  const btnKnow = document.getElementById("btn-know");
+  const btnUndo = document.getElementById("btn-undo");
+  const btnSwapSides = document.getElementById("btn-swap-sides");
+  const swapLabel = document.getElementById("swap-label");
+  const btnShuffle = document.getElementById("btn-shuffle");
+  const btnResetProgress = document.getElementById("btn-reset-progress");
 
-  // État de l'application
-  let currentDeckNode = null;
-  let currentCards = [];
-  let currentIndex = 0;
-  let isAnswerShown = false;
-  let styleElement = null;
+  // Summary & Victory
+  const summaryTitle = document.getElementById("summary-title");
+  const summarySubtitle = document.getElementById("summary-subtitle");
+  const summaryKnown = document.getElementById("summary-known");
+  const summaryUnknown = document.getElementById("summary-unknown");
+  const btnNextRound = document.getElementById("btn-next-round");
+  const victorySubtitle = document.getElementById("victory-subtitle");
+  const btnNextDeck = document.getElementById("btn-next-deck");
+  const btnRestartDeck = document.getElementById("btn-restart-deck");
 
-  // Chart instances
-  let chartRatingsInstance = null;
-  let chartActivityInstance = null;
+  // Cloud Sync UI
+  const cloudAuthBtn = document.getElementById("cloud-auth-btn");
+  const cloudAuthLabel = document.getElementById("cloud-auth-label");
+  const cloudSyncBadge = document.getElementById("cloud-sync-badge");
+  const cloudSyncDot = document.getElementById("cloud-sync-dot");
+  const cloudSyncText = document.getElementById("cloud-sync-text");
 
-  updateHeaderGamification();
+  // --- État de l'application ---
+  let sessionsCache = new Map(); // deckName -> { knownIds: [], unknownIds: [], roundNumber, totalCards, lastUpdated }
+  let flatDeckList = []; // Liste ordonnée des paquets/sous-paquets pour "Paquet suivant"
+  let activeDeckName = null;
+  let activeDeckCards = []; // Array de cartes Anki du paquet actif
+  let activeDeckCardMap = new Map(); // String(card.id) -> card
+  let expandedNodes = new Set();
 
-  // --- Chargement de la bibliothèque IndexedDB au démarrage ---
-  await loadLibraryFromStorage();
+  // État Quizlet du paquet actif
+  let knownIds = new Set();
+  let unknownIds = new Set();
+  let roundQueue = []; // Array de String(card.id) à voir dans le tour en cours
+  let roundIndex = 0;
+  let roundNumber = 1;
+  let isFlipped = false;
+  let swapSides = false;
+  let undoStack = [];
+  let isAnimatingAnswer = false;
+  let toastTimer = null;
 
-  // --- Initialisation de la Synchronisation Cloud (Firebase) ---
-  initCloudSyncUI();
+  // =========================================================================
+  // 1. UTILITAIRES & DRAWER MOBILE
+  // =========================================================================
 
-  function initCloudSyncUI() {
-    const authBtn = document.getElementById("cloud-auth-btn");
-    const syncBadge = document.getElementById("cloud-sync-badge");
-    const syncDot = document.getElementById("cloud-sync-dot");
-    const syncText = document.getElementById("cloud-sync-text");
-    const modal = document.getElementById("firebase-config-modal");
-    const configInput = document.getElementById("firebase-config-input");
-    const btnCloseModal = document.getElementById("btn-close-firebase-modal");
-    const btnCancelModal = document.getElementById("btn-cancel-firebase-modal");
-    const btnSaveConfig = document.getElementById("btn-save-firebase-config");
+  function showStatus(message, isError = false) {
+    if (!statusToast) return;
+    if (toastTimer) clearTimeout(toastTimer);
 
-    if (!cloudSync || !authBtn) return;
+    statusToast.textContent = message;
+    statusToast.className = `fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl shadow-2xl text-xs sm:text-sm font-semibold z-50 transition-all duration-200 max-w-[90vw] text-center pointer-events-none ${
+      isError ? "bg-red-600 text-white" : "bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
+    }`;
+    statusToast.classList.remove("hidden", "opacity-0");
 
-    const updateSyncBadge = (state, msg) => {
-      if (!syncBadge || !syncDot || !syncText) return;
-      syncBadge.classList.remove("hidden");
-      syncDot.className = "w-2 h-2 rounded-full";
-      if (state === "synced" || state === "connected") {
-        syncDot.classList.add("bg-emerald-500");
-        syncText.textContent = "Cloud synchronisé";
-      } else if (state === "syncing") {
-        syncDot.classList.add("bg-amber-500", "animate-pulse");
-        syncText.textContent = "Synchro...";
-      } else if (state === "error") {
-        syncDot.classList.add("bg-red-500");
-        syncText.textContent = "Erreur Cloud";
-      } else {
-        syncDot.classList.add("bg-slate-400");
-        syncText.textContent = "Local";
-      }
-      if (msg) syncBadge.title = msg;
+    toastTimer = setTimeout(() => {
+      statusToast.classList.add("opacity-0");
+      setTimeout(() => statusToast.classList.add("hidden"), 220);
+    }, 2800);
+  }
+
+  function openDrawer() {
+    appSidebar.classList.remove("-translate-x-full");
+    mobileOverlay.classList.remove("hidden");
+  }
+
+  function closeDrawer() {
+    appSidebar.classList.add("-translate-x-full");
+    mobileOverlay.classList.add("hidden");
+  }
+
+  btnOpenDrawer?.addEventListener("click", openDrawer);
+  btnCloseDrawer?.addEventListener("click", closeDrawer);
+  mobileOverlay?.addEventListener("click", closeDrawer);
+
+  function shuffleArray(arr) {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+
+  function shortDeckLabel(fullName) {
+    if (!fullName) return "Anki Cards";
+    const parts = fullName.split("::");
+    return parts[parts.length - 1];
+  }
+
+  // =========================================================================
+  // 2. GESTION DES SESSIONS (INDEXEDDB + FIREBASE CLOUD SYNC)
+  // =========================================================================
+
+  async function loadAllLocalSessions() {
+    try {
+      const list = await learnStore.getAllSessions();
+      sessionsCache.clear();
+      list.forEach((s) => {
+        if (s && s.deckName) {
+          sessionsCache.set(s.deckName, normalizeSession(s));
+        }
+      });
+    } catch (e) {
+      console.warn("Impossible de charger les sessions locales :", e);
+    }
+  }
+
+  function normalizeSession(raw) {
+    // Supporte aussi l'ancien format cardStages si des sessions existaient déjà
+    let kIds = Array.isArray(raw.knownIds) ? raw.knownIds.map(String) : [];
+    let uIds = Array.isArray(raw.unknownIds) ? raw.unknownIds.map(String) : [];
+
+    if (kIds.length === 0 && uIds.length === 0 && raw.cardStages && typeof raw.cardStages === "object") {
+      Object.entries(raw.cardStages).forEach(([id, st]) => {
+        if (st && st.stage === "mastered") kIds.push(String(id));
+        else if (st && st.stage === "learning") uIds.push(String(id));
+      });
+    }
+
+    return {
+      deckName: raw.deckName,
+      knownIds: Array.from(new Set(kIds)),
+      unknownIds: Array.from(new Set(uIds.filter((id) => !kIds.includes(id)))),
+      roundNumber: raw.roundNumber || 1,
+      totalCards: raw.totalCards || 0,
+      lastUpdated: raw.lastUpdated || Date.now(),
+    };
+  }
+
+  async function saveActiveSession() {
+    if (!activeDeckName) return;
+    const sessionData = {
+      deckName: activeDeckName,
+      knownIds: Array.from(knownIds),
+      unknownIds: Array.from(unknownIds),
+      roundNumber,
+      totalCards: activeDeckCards.length,
+      lastUpdated: Date.now(),
     };
 
-    const refreshAllProgressUI = () => {
-      updateHeaderGamification();
-      if (parser.decks && parser.decks.size > 0) {
-        const rootNodes = buildTreeFromDecks(Array.from(parser.decks.values()));
-        renderDeckTree(rootNodes, deckTreeContainer);
-        renderAnalyticsDashboard();
+    sessionsCache.set(activeDeckName, sessionData);
+
+    try {
+      await learnStore.saveSession(activeDeckName, sessionData);
+    } catch (e) {
+      console.warn("Erreur sauvegarde IndexedDB :", e);
+    }
+
+    if (cloudSync && cloudSync.user) {
+      cloudSync.pushSession(activeDeckName, sessionData);
+    }
+
+    refreshSidebarTree();
+  }
+
+  function applyRemoteSessions(updatedList) {
+    let activeUpdated = false;
+    updatedList.forEach((raw) => {
+      const norm = normalizeSession(raw);
+      sessionsCache.set(norm.deckName, norm);
+      if (norm.deckName === activeDeckName) {
+        activeUpdated = true;
       }
+    });
+
+    refreshSidebarTree();
+
+    if (activeUpdated && activeDeckName) {
+      const latest = sessionsCache.get(activeDeckName);
+      if (latest) {
+        restoreSessionStateForActiveDeck(latest);
+        showStatus("Progression synchronisée depuis un autre appareil ☁️");
+      }
+    }
+  }
+
+  function initCloudSyncUI() {
+    if (!cloudSync || !cloudAuthBtn) return;
+
+    const updateSyncBadge = (state, msg) => {
+      if (!cloudSyncBadge || !cloudSyncDot || !cloudSyncText) return;
+      cloudSyncDot.className = "w-2 h-2 rounded-full";
+      if (state === "synced") {
+        cloudSyncDot.classList.add("bg-emerald-500");
+        cloudSyncText.textContent = "Synchronisé";
+      } else if (state === "syncing") {
+        cloudSyncDot.classList.add("bg-amber-500", "animate-pulse");
+        cloudSyncText.textContent = "Synchro...";
+      } else if (state === "error") {
+        cloudSyncDot.classList.add("bg-red-500");
+        cloudSyncText.textContent = "Erreur";
+      } else {
+        cloudSyncDot.classList.add("bg-slate-400");
+        cloudSyncText.textContent = "Local";
+      }
+      if (msg) cloudSyncBadge.title = msg;
     };
 
     cloudSync.onStatusChange(updateSyncBadge);
 
     cloudSync.onAuthChange(async (user) => {
       if (user) {
-        const shortName = user.displayName ? user.displayName.split(" ")[0] : (user.email || "Compte");
-        authBtn.textContent = `☁️ ${shortName} (Déconnexion)`;
-        authBtn.classList.remove("bg-blue-50", "text-blue-700", "border-blue-200");
-        authBtn.classList.add("bg-emerald-50", "dark:bg-emerald-900/30", "text-emerald-700", "dark:text-emerald-300", "border-emerald-200", "dark:border-emerald-800");
+        const shortName = user.displayName ? user.displayName.split(" ")[0] : "Connecté";
+        if (cloudAuthLabel) cloudAuthLabel.textContent = shortName;
+        cloudAuthBtn.classList.remove("bg-blue-50", "text-blue-700", "border-blue-200");
+        cloudAuthBtn.classList.add(
+          "bg-emerald-50",
+          "dark:bg-emerald-900/30",
+          "text-emerald-700",
+          "dark:text-emerald-300",
+          "border-emerald-200",
+          "dark:border-emerald-800"
+        );
 
-        // 1. Synchroniser les statistiques globales + évaluations
-        const merged = await cloudSync.pullAndMergeStats(statsTracker.data);
-        statsTracker.replaceData(merged);
-        refreshAllProgressUI();
+        const syncedMap = await cloudSync.syncAllSessions(learnStore);
+        syncedMap.forEach((s, name) => sessionsCache.set(name, normalizeSession(s)));
+        refreshSidebarTree();
 
-        // 2. Synchroniser toutes les sessions Quizlet
-        await cloudSync.syncAllSessions(learnStore);
-
-        // 3. Écouter les mises à jour en temps réel depuis un autre appareil
-        cloudSync.subscribeStats((remoteData) => {
-          const updated = cloudSync.mergeStats(statsTracker.data, remoteData);
-          statsTracker.replaceData(updated);
-          refreshAllProgressUI();
-        });
-      } else {
-        authBtn.textContent = "☁️ Synchro Google";
-        authBtn.classList.remove("bg-emerald-50", "dark:bg-emerald-900/30", "text-emerald-700", "dark:text-emerald-300", "border-emerald-200", "dark:border-emerald-800");
-        authBtn.classList.add("bg-blue-50", "text-blue-700", "border-blue-200");
-      }
-    });
-
-    const closeModal = () => modal?.classList.add("hidden");
-    btnCloseModal?.addEventListener("click", closeModal);
-    btnCancelModal?.addEventListener("click", closeModal);
-
-    btnSaveConfig?.addEventListener("click", async () => {
-      try {
-        const raw = (configInput?.value || "").trim();
-        // Accepte du JSON pur ou un bloc JS "const firebaseConfig = { ... };"
-        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error("Impossible de trouver un objet { ... } valide.");
-        let parsed;
-        try {
-          parsed = JSON.parse(jsonMatch[0]);
-        } catch (e) {
-          // Convertit les clés JS sans guillemets en JSON valide
-          const normalized = jsonMatch[0]
-            .replace(/(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '"$2":')
-            .replace(/'/g, '"')
-            .replace(/,\s*}/g, "}");
-          parsed = JSON.parse(normalized);
+        if (activeDeckName && sessionsCache.has(activeDeckName)) {
+          restoreSessionStateForActiveDeck(sessionsCache.get(activeDeckName));
         }
-        cloudSync.saveCustomConfig(parsed);
-        closeModal();
-        showStatus("Configuration Firebase enregistrée ! Connexion en cours...");
-        await cloudSync.init();
-        await cloudSync.signInWithGoogle();
-      } catch (err) {
-        showStatus(`Config invalide : ${err.message}`, true);
+
+        cloudSync.subscribeSessions(learnStore, applyRemoteSessions);
+      } else {
+        if (cloudAuthLabel) cloudAuthLabel.textContent = "Google";
+        cloudAuthBtn.classList.remove(
+          "bg-emerald-50",
+          "dark:bg-emerald-900/30",
+          "text-emerald-700",
+          "dark:text-emerald-300",
+          "border-emerald-200",
+          "dark:border-emerald-800"
+        );
+        cloudAuthBtn.classList.add("bg-blue-50", "text-blue-700", "border-blue-200");
       }
     });
 
-    authBtn.addEventListener("click", async () => {
+    cloudAuthBtn.addEventListener("click", async () => {
       if (cloudSync.user) {
-        if (confirm("Se déconnecter de la synchronisation Cloud Google ? (Vos données locales restent conservées)")) {
+        if (confirm("Se déconnecter de la synchronisation Google ? (Ta progression locale reste sauvegardée)")) {
           await cloudSync.signOut();
           showStatus("Déconnecté du Cloud.");
         }
@@ -293,910 +320,790 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
 
       if (!cloudSync.isConfigured()) {
-        modal?.classList.remove("hidden");
+        showStatus("Firebase n'est pas configuré dans js/firebase_config.js", true);
         return;
       }
 
       try {
         await cloudSync.signInWithGoogle();
-        showStatus("Connecté ! Synchronisation de votre progression en cours...");
+        showStatus("Connecté ! Synchronisation activée ☁️");
       } catch (err) {
-        showStatus(`Erreur de connexion Google : ${err.message}`, true);
+        showStatus(`Connexion impossible : ${err.message}`, true);
       }
     });
 
     cloudSync.init();
   }
 
-  async function loadLibraryFromStorage() {
+  // =========================================================================
+  // 3. CHARGEMENT DES FICHIERS .APKG & BIBLIOTHÈQUE
+  // =========================================================================
+
+  async function loadApkgBuffer(arrayBuffer, displayName, saveId = null) {
     try {
-      const savedPackages = await libraryStore.getAllPackages();
-      renderSavedPackagesList(savedPackages);
-      if (savedPackages.length > 0) {
-        const latest = savedPackages.sort((a, b) => b.timestamp - a.timestamp)[0];
-        showStatus(`Chargement de '${latest.name}' depuis votre bibliothèque...`);
-        await parser.loadApkg(latest.buffer);
-        populateDecksAndTree(Array.from(parser.decks.values()));
-        updateGlobalStats({
-          decks: Array.from(parser.decks.values()),
-          totalNotes: parser.notes.size,
-          totalCards: parser.cards.length,
-          totalMedia: parser.mediaMap.size,
-        });
-        uploadSection.classList.add("hidden");
-        mainAppSection.classList.remove("hidden");
+      showStatus(`Chargement de "${displayName}"...`);
+      if (saveId) {
+        await libraryStore.savePackage(saveId, displayName, arrayBuffer);
+        await renderLibraryList();
       }
-    } catch (e) {
-      console.warn("Impossible de charger la bibliothèque IndexedDB :", e);
-    }
-  }
 
-  function renderSavedPackagesList(packages) {
-    const container = document.getElementById("saved-packages-list");
-    const countBadge = document.getElementById("library-count-badge");
-    if (countBadge) countBadge.textContent = packages.length;
-    if (!container) return;
+      const result = await parser.loadApkg(arrayBuffer);
+      const decks = result.decks;
+      sidebarTotalCards.textContent = `${result.totalCards} cartes`;
 
-    container.innerHTML = "";
-    if (packages.length === 0) {
-      container.innerHTML = "<span class='text-slate-400 italic'>Aucun paquet sauvegardé</span>";
-      return;
-    }
+      // Prépare l'arborescence et ouvre le premier paquet/sous-paquet avec des cartes
+      const tree = buildDeckTree(decks);
+      flatDeckList = collectOrderedDeckNodes(tree);
 
-    packages.forEach((pkg) => {
-      const div = document.createElement("div");
-      div.className = "flex items-center justify-between py-1 px-2 rounded hover:bg-slate-100 dark:hover:bg-slate-700/50 group cursor-pointer transition-colors";
-      div.innerHTML = `
-        <span class="truncate max-w-[130px] text-slate-700 dark:text-slate-300 font-medium" title="${pkg.name}">${pkg.name}</span>
-        <button class="delete-pkg-btn text-slate-400 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity p-0.5" title="Supprimer de la bibliothèque">🗑️</button>
-      `;
+      // Déplie automatiquement les nœuds racines
+      tree.forEach((root) => expandedNodes.add(root.fullName));
+      refreshSidebarTree();
 
-      div.addEventListener("click", async (e) => {
-        if (e.target.classList.contains("delete-pkg-btn")) {
-          e.stopPropagation();
-          await libraryStore.deletePackage(pkg.id);
-          const updated = await libraryStore.getAllPackages();
-          renderSavedPackagesList(updated);
-          showStatus(`Paquet '${pkg.name}' supprimé.`);
-          return;
-        }
-        await parser.loadApkg(pkg.buffer);
-        populateDecksAndTree(Array.from(parser.decks.values()));
-      });
-
-      container.appendChild(div);
-    });
-  }
-
-  if (clearLibraryBtn) {
-    clearLibraryBtn.addEventListener("click", async () => {
-      if (confirm("Voulez-vous vider tous les paquets enregistrés dans votre bibliothèque ?")) {
-        await libraryStore.clearAll();
-        renderSavedPackagesList([]);
-        showStatus("Bibliothèque vidée.");
+      // Sélectionne le premier sous-paquet (ou paquet racine) contenant des cartes
+      const firstSubdeck = flatDeckList.find((n) => n.children.length === 0 && n.allCards.length > 0) || flatDeckList[0];
+      if (firstSubdeck) {
+        selectDeckNode(firstSubdeck);
       }
-    });
-  }
 
-  function updateHeaderGamification() {
-    if (!userStreakEl) return;
-    userStreakEl.textContent = `${statsTracker.data.streak}j`;
-    if (gamificationHeader) gamificationHeader.classList.remove("hidden");
-  }
-
-
-  // --- Notifications Toast ---
-  function showStatus(message, isError = false) {
-    statusToast.textContent = message;
-    statusToast.className = `fixed bottom-6 right-6 px-5 py-3 rounded-xl shadow-2xl text-sm font-medium z-50 transition-all duration-300 transform translate-y-0 ${
-      isError ? "bg-red-600 text-white" : "bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
-    }`;
-    statusToast.classList.remove("hidden", "opacity-0", "translate-y-4");
-
-    setTimeout(() => {
-      statusToast.classList.add("opacity-0", "translate-y-4");
-      setTimeout(() => statusToast.classList.add("hidden"), 300);
-    }, 3500);
-  }
-
-  // --- Chargement de fichier .apkg ---
-  async function handleFile(file) {
-    if (!file) return;
-    try {
-      showStatus("Lecture et décompression du paquet...");
-      const arrayBuffer = await file.arrayBuffer();
-
-      // 1. Décodage et chargement immédiat des cartes (prioritaire)
-      const result = await parser.loadApkg(arrayBuffer, (msg) => showStatus(msg));
-
-      populateDecksAndTree(result.decks);
-      updateGlobalStats(result);
-      switchTab("study");
-
-      uploadSection.classList.add("hidden");
-      mainAppSection.classList.remove("hidden");
-      showStatus(`Paquet '${file.name}' chargé avec succès ! (${result.totalCards} cartes)`);
-
-      // 2. Sauvegarde facultative dans IndexedDB (Session Anatole) en arrière-plan
-      try {
-        await libraryStore.savePackage(file.name, file.name, arrayBuffer);
-        const savedPackages = await libraryStore.getAllPackages();
-        renderSavedPackagesList(savedPackages);
-      } catch (storageErr) {
-        console.warn("Sauvegarde IndexedDB ignorée :", storageErr);
-      }
+      welcomeView.classList.add("hidden");
+      studyView.classList.remove("hidden");
+      showStatus(`${result.totalCards} cartes prêtes !`);
     } catch (err) {
-      console.error("Erreur chargement paquet :", err);
+      console.error(err);
       showStatus(`Erreur : ${err.message}`, true);
-      alert(`Impossible d'ouvrir le fichier '${file.name}' :\n\n${err.message}\n\nSi le problème persiste, vérifiez votre connexion Internet pour le téléchargement du moteur SQLite WebAssembly ou rafraîchissez la page sans cache (Ctrl + F5).`);
     }
   }
 
-  // Clic direct n'importe où dans la zone de drag & drop
-  dropZone.addEventListener("click", (e) => {
-    if (e.target !== fileInput && !e.target.closest("label")) {
-      fileInput.value = "";
-      fileInput.click();
-    }
-  });
-
-  // Réinitialiser la valeur du sélecteur à chaque clic
-  fileInput.addEventListener("click", () => {
-    fileInput.value = "";
-  });
-
-  // Drag & drop
-  ["dragenter", "dragover"].forEach((eventName) => {
-    dropZone.addEventListener(eventName, (e) => {
-      e.preventDefault();
-      dropZone.classList.add("border-blue-500", "bg-blue-50/50", "dark:bg-blue-900/20");
-    });
-  });
-
-  ["dragleave", "drop"].forEach((eventName) => {
-    dropZone.addEventListener(eventName, (e) => {
-      e.preventDefault();
-      dropZone.classList.remove("border-blue-500", "bg-blue-50/50", "dark:bg-blue-900/20");
-    });
-  });
-
-  dropZone.addEventListener("drop", (e) => {
-    const file = e.dataTransfer.files[0];
-    if (file) handleFile(file);
-  });
-
-  fileInput.addEventListener("change", (e) => {
-    const file = e.target.files[0];
-    if (file) handleFile(file);
-  });
-
-  // Chargement du paquet démo direct (si présent)
-  loadDemoBtn?.addEventListener("click", async () => {
+  async function loadVocabBuiltIn() {
     try {
-      showStatus("Téléchargement du paquet de démonstration...");
-      const response = await fetch("demo_deck.apkg");
-      if (!response.ok) throw new Error("Fichier demo_deck.apkg introuvable sur le serveur.");
-      const blob = await response.blob();
-      const arrayBuffer = await blob.arrayBuffer();
-
-      await libraryStore.savePackage("demo_deck.apkg", "Démo - Web & Python", arrayBuffer);
-      const savedPackages = await libraryStore.getAllPackages();
-      renderSavedPackagesList(savedPackages);
-
-      const result = await parser.loadApkg(arrayBuffer);
-      populateDecksAndTree(result.decks);
-      updateGlobalStats(result);
-      switchTab("study");
-
-      uploadSection.classList.add("hidden");
-      mainAppSection.classList.remove("hidden");
-      showStatus("Paquet démo chargé et enregistré dans votre bibliothèque !");
-    } catch (err) {
-      showStatus(`Impossible de charger le paquet démo : ${err.message}`, true);
-    }
-  });
-
-  // Chargement direct du paquet Vocabulaire Anglais
-  loadVocabBtn?.addEventListener("click", async () => {
-    try {
-      showStatus("Téléchargement du paquet Vocabulaire Anglais (206 cartes)...");
+      closeDrawer();
+      showStatus("Téléchargement du paquet Vocabulaire Anglais...");
       const response = await fetch("Vocabulaire_Anglais.apkg");
-      if (!response.ok) throw new Error("Fichier Vocabulaire_Anglais.apkg introuvable sur le serveur.");
-      const blob = await response.blob();
-      const arrayBuffer = await blob.arrayBuffer();
-
-      await libraryStore.savePackage("Vocabulaire_Anglais.apkg", "Vocabulaire Anglais (206 cartes)", arrayBuffer);
-      const savedPackages = await libraryStore.getAllPackages();
-      renderSavedPackagesList(savedPackages);
-
-      const result = await parser.loadApkg(arrayBuffer);
-      populateDecksAndTree(result.decks);
-      updateGlobalStats(result);
-      switchTab("study");
-
-      uploadSection.classList.add("hidden");
-      mainAppSection.classList.remove("hidden");
-      showStatus("Paquet Vocabulaire Anglais (206 cartes) chargé et prêt pour révision !");
+      if (!response.ok) throw new Error("Fichier Vocabulaire_Anglais.apkg introuvable.");
+      const buffer = await (await response.blob()).arrayBuffer();
+      await loadApkgBuffer(buffer, "Vocabulaire Anglais", "Vocabulaire_Anglais.apkg");
     } catch (err) {
       showStatus(`Impossible de charger le paquet : ${err.message}`, true);
     }
-  });
-
-  document.getElementById("btn-new-deck").addEventListener("click", () => {
-    fileInput.value = "";
-    uploadSection.classList.remove("hidden");
-    mainAppSection.classList.add("hidden");
-  });
-
-  // --- Gestion des Decks & Arborescence (+/-) ---
-  function populateDecksAndTree(decks) {
-    const rootNodes = buildTreeFromDecks(decks);
-    renderDeckTree(rootNodes, deckTreeContainer);
-
-    if (treeTotalCardsEl) {
-      treeTotalCardsEl.textContent = `${parser.cards.length} cartes au total`;
-    }
-
-    if (rootNodes.length > 0) {
-      selectDeckByNode(rootNodes[0]);
-    }
   }
 
-  function buildTreeFromDecks(decks) {
-    const rootNodes = [];
-    const nodeMap = new Map();
+  async function handleFileUpload(file) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".apkg")) {
+      showStatus("Veuillez sélectionner un fichier .apkg valide.", true);
+      return;
+    }
+    closeDrawer();
+    const buffer = await file.arrayBuffer();
+    await loadApkgBuffer(buffer, file.name.replace(/\.apkg$/i, ""), file.name);
+  }
 
+  btnLoadVocabSidebar?.addEventListener("click", loadVocabBuiltIn);
+  btnLoadVocabHero?.addEventListener("click", loadVocabBuiltIn);
+
+  fileInput?.addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (file) handleFileUpload(file);
+    fileInput.value = "";
+  });
+
+  // Drag & Drop global sur la zone principale
+  dropZone?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropZone.classList.add("ring-2", "ring-blue-500", "ring-inset");
+  });
+  dropZone?.addEventListener("dragleave", () => {
+    dropZone.classList.remove("ring-2", "ring-blue-500", "ring-inset");
+  });
+  dropZone?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("ring-2", "ring-blue-500", "ring-inset");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleFileUpload(file);
+  });
+
+  async function renderLibraryList() {
+    const packages = await libraryStore.getAllPackages();
+    savedPackagesList.innerHTML = "";
+
+    if (!packages || packages.length === 0) {
+      savedPackagesList.innerHTML = `<p class="text-xs text-slate-400 italic px-2">Aucun fichier enregistré.</p>`;
+      btnClearLibrary?.classList.add("hidden");
+      return;
+    }
+
+    btnClearLibrary?.classList.remove("hidden");
+    packages.sort((a, b) => b.timestamp - a.timestamp);
+
+    packages.forEach((pkg) => {
+      const row = document.createElement("div");
+      row.className = "flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200/70 dark:border-slate-700/70 transition-colors";
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "flex-1 text-left text-xs font-semibold text-slate-700 dark:text-slate-200 truncate cursor-pointer";
+      openBtn.textContent = `📦 ${pkg.name}`;
+      openBtn.onclick = () => {
+        closeDrawer();
+        loadApkgBuffer(pkg.buffer, pkg.name);
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "text-slate-400 hover:text-red-500 text-xs px-1 cursor-pointer";
+      delBtn.title = "Supprimer de la bibliothèque";
+      delBtn.textContent = "✕";
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await libraryStore.deletePackage(pkg.id);
+        await renderLibraryList();
+        showStatus(`"${pkg.name}" retiré.`);
+      };
+
+      row.appendChild(openBtn);
+      row.appendChild(delBtn);
+      savedPackagesList.appendChild(row);
+    });
+  }
+
+  btnClearLibrary?.addEventListener("click", async () => {
+    if (confirm("Vider la bibliothèque locale de fichiers .apkg ?")) {
+      await libraryStore.clearAll();
+      await renderLibraryList();
+      showStatus("Bibliothèque vidée.");
+    }
+  });
+
+  // =========================================================================
+  // 4. ARBORESCENCE DES PAQUETS & PROGRESSION PAR SOUS-PAQUET
+  // =========================================================================
+
+  function buildDeckTree(decks) {
     const activeDecks = decks.filter((d) => d.cards.length > 0 || d.name !== "Default");
-    const listToProcess = activeDecks.length > 0 ? activeDecks : decks;
+    const list = activeDecks.length > 0 ? activeDecks : decks;
+    const map = new Map();
 
-    listToProcess.forEach((deck) => {
+    list.forEach((deck) => {
       const parts = deck.name.split("::");
-      let currentPath = "";
-
+      let acc = "";
       parts.forEach((part, idx) => {
-        const parentPath = currentPath;
-        currentPath = currentPath ? `${currentPath}::${part}` : part;
-
-        if (!nodeMap.has(currentPath)) {
-          const newNode = {
-            path: currentPath,
+        acc = idx === 0 ? part : `${acc}::${part}`;
+        if (!map.has(acc)) {
+          map.set(acc, {
             name: part,
-            deckId: idx === parts.length - 1 ? deck.id : null,
-            cards: [],
+            fullName: acc,
+            directCards: [],
+            allCards: [],
             children: [],
-            isExpanded: true,
-          };
-          nodeMap.set(currentPath, newNode);
-
-          if (parentPath && nodeMap.has(parentPath)) {
-            nodeMap.get(parentPath).children.push(newNode);
-          } else {
-            rootNodes.push(newNode);
-          }
+          });
         }
-
         if (idx === parts.length - 1) {
-          nodeMap.get(currentPath).cards = deck.cards;
-          nodeMap.get(currentPath).deckId = deck.id;
+          map.get(acc).directCards.push(...deck.cards);
         }
       });
     });
 
-    return rootNodes;
-  }
+    const roots = [];
+    map.forEach((node, fullName) => {
+      const lastSep = fullName.lastIndexOf("::");
+      if (lastSep === -1) {
+        roots.push(node);
+      } else {
+        const parent = map.get(fullName.substring(0, lastSep));
+        if (parent) parent.children.push(node);
+        else roots.push(node);
+      }
+    });
 
-  function renderDeckTree(treeNodes, containerEl) {
-    if (!containerEl) return;
-    containerEl.innerHTML = "";
-    if (treeNodes.length === 0) {
-      containerEl.innerHTML = "<span class='text-slate-400 text-xs italic'>Aucun paquet trouvé</span>";
-      return;
+    function aggregate(node) {
+      let cards = [...node.directCards];
+      node.children.sort((a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }));
+      node.children.forEach((child) => {
+        cards.push(...aggregate(child));
+      });
+      node.allCards = cards;
+      return cards;
     }
 
-    function createTreeNodeHTML(node, isRootLevel = false) {
-      const wrapper = document.createElement("div");
-      wrapper.className = "tree-node-wrapper space-y-0.5";
+    roots.sort((a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }));
+    roots.forEach(aggregate);
+    return roots;
+  }
 
-      const subCards = getAllCardsInSubtree(node);
-      const totalCardsInSubtree = subCards.length;
+  function collectOrderedDeckNodes(roots) {
+    const out = [];
+    function walk(node) {
+      out.push(node);
+      node.children.forEach(walk);
+    }
+    roots.forEach(walk);
+    return out;
+  }
+
+  function getDeckMasteryCounts(node) {
+    const total = node.allCards.length;
+    if (total === 0) return { known: 0, total: 0, pct: 0 };
+
+    // Compte combien de cartes de ce nœud sont connues dans sa session ou dans celles de ses enfants
+    const knownSet = new Set();
+    const ownSession = sessionsCache.get(node.fullName);
+    if (ownSession) {
+      ownSession.knownIds.forEach((id) => knownSet.add(String(id)));
+    }
+    if (node.children.length > 0) {
+      const walkChildren = (n) => {
+        const s = sessionsCache.get(n.fullName);
+        if (s) s.knownIds.forEach((id) => knownSet.add(String(id)));
+        n.children.forEach(walkChildren);
+      };
+      node.children.forEach(walkChildren);
+    }
+
+    let known = 0;
+    node.allCards.forEach((c) => {
+      if (knownSet.has(String(c.id))) known++;
+    });
+
+    return { known, total, pct: Math.round((known / total) * 100) };
+  }
+
+  function refreshSidebarTree() {
+    if (!parser.decks || parser.decks.size === 0) return;
+    const roots = buildDeckTree(Array.from(parser.decks.values()));
+    flatDeckList = collectOrderedDeckNodes(roots);
+    deckTreeContainer.innerHTML = "";
+
+    function renderNode(node, depth = 0) {
       const hasChildren = node.children.length > 0;
-      const isSelected = currentDeckNode && currentDeckNode.path === node.path;
+      const isExpanded = expandedNodes.has(node.fullName);
+      const isSelected = activeDeckName === node.fullName;
+      const { known, total, pct } = getDeckMasteryCounts(node);
 
-      const itemDiv = document.createElement("div");
-      itemDiv.className = `tree-item flex items-center justify-between px-2 py-1.5 rounded-lg text-xs cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors ${
-        isSelected ? "tree-node-selected" : ""
+      const wrapper = document.createElement("div");
+
+      const item = document.createElement("div");
+      item.style.paddingLeft = `${depth * 12 + 8}px`;
+      item.className = `group flex items-center gap-2 pr-2.5 py-2 rounded-xl cursor-pointer transition-colors ${
+        isSelected
+          ? "bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 ring-1 ring-blue-200 dark:ring-blue-800"
+          : "hover:bg-slate-100 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-200"
       }`;
 
-      itemDiv.innerHTML = `
-        <div class="flex items-center space-x-1.5 truncate">
-          ${
-            hasChildren
-              ? `<span class="tree-toggle-btn">${node.isExpanded ? "−" : "+"}</span>`
-              : `<span class="text-slate-400 font-mono text-[10px]">•</span>`
-          }
-          <span class="font-medium text-slate-800 dark:text-slate-200 truncate">${node.name}</span>
-        </div>
-        <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 font-bold">${totalCardsInSubtree}</span>
-      `;
-
-      itemDiv.addEventListener("click", (e) => {
-        if (e.target.classList.contains("tree-toggle-btn")) {
+      if (hasChildren) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "w-5 h-5 shrink-0 flex items-center justify-center rounded-md text-[11px] font-bold bg-slate-200/70 dark:bg-slate-700/80 text-slate-600 dark:text-slate-300 cursor-pointer";
+        toggle.textContent = isExpanded ? "−" : "+";
+        toggle.onclick = (e) => {
           e.stopPropagation();
-          node.isExpanded = !node.isExpanded;
-          renderDeckTree(treeNodes, containerEl);
-          return;
-        }
-        selectDeckByNode(node);
-      });
-
-      wrapper.appendChild(itemDiv);
-
-      // Affichage des statistiques de début de branche (uniquement au niveau racine, pas sous-dossiers)
-      if (isRootLevel && totalCardsInSubtree > 0) {
-        let knownCount = 0;
-        subCards.forEach((c) => {
-          const r = statsTracker.data.cardRatings ? statsTracker.data.cardRatings[c.id] : 0;
-          if (r === 3 || r === 4) knownCount++;
-        });
-        const remainingCount = totalCardsInSubtree - knownCount;
-
-        const rootStatsDiv = document.createElement("div");
-        rootStatsDiv.className = "flex items-center space-x-2 text-[10px] text-slate-500 dark:text-slate-400 pl-4 py-0.5 border-b border-slate-100 dark:border-slate-800 mb-1";
-        rootStatsDiv.innerHTML = `
-          <span class="text-emerald-600 dark:text-emerald-400 font-semibold">🟢 ${knownCount} connues</span>
-          <span>·</span>
-          <span class="text-amber-600 dark:text-amber-400 font-semibold">🔄 ${remainingCount} à réviser</span>
-        `;
-        wrapper.appendChild(rootStatsDiv);
+          if (expandedNodes.has(node.fullName)) expandedNodes.delete(node.fullName);
+          else expandedNodes.add(node.fullName);
+          refreshSidebarTree();
+        };
+        item.appendChild(toggle);
+      } else {
+        const dot = document.createElement("span");
+        dot.className = `w-2 h-2 shrink-0 rounded-full ml-1.5 ${
+          pct === 100 ? "bg-emerald-500" : known > 0 ? "bg-blue-500" : "bg-slate-300 dark:bg-slate-600"
+        }`;
+        item.appendChild(dot);
       }
 
-      if (hasChildren && node.isExpanded) {
-        const childrenContainer = document.createElement("div");
-        childrenContainer.className = "tree-children pl-3 space-y-0.5 border-l border-slate-200 dark:border-slate-700 ml-2 mt-0.5";
-        node.children.forEach((child) => {
-          childrenContainer.appendChild(createTreeNodeHTML(child, false));
-        });
-        wrapper.appendChild(childrenContainer);
+      const textCol = document.createElement("div");
+      textCol.className = "flex-1 min-w-0";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "flex items-center justify-between gap-2";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = `text-xs truncate ${hasChildren ? "font-bold" : "font-semibold"}`;
+      nameEl.textContent = node.name;
+      nameEl.title = node.name;
+
+      const countEl = document.createElement("span");
+      countEl.className = `text-[10px] font-mono shrink-0 ${
+        pct === 100 ? "text-emerald-600 dark:text-emerald-400 font-bold" : "text-slate-400"
+      }`;
+      countEl.textContent = pct === 100 ? "✓ 100%" : `${known}/${total}`;
+
+      titleRow.appendChild(nameEl);
+      titleRow.appendChild(countEl);
+      textCol.appendChild(titleRow);
+
+      // Mini barre de progression
+      if (total > 0) {
+        const barBg = document.createElement("div");
+        barBg.className = "w-full h-1 rounded-full bg-slate-200 dark:bg-slate-700/80 mt-1 overflow-hidden";
+        const barFill = document.createElement("div");
+        barFill.className = `h-full rounded-full transition-all duration-300 ${
+          pct === 100 ? "bg-emerald-500" : "bg-blue-500"
+        }`;
+        barFill.style.width = `${pct}%`;
+        barBg.appendChild(barFill);
+        textCol.appendChild(barBg);
+      }
+
+      item.appendChild(textCol);
+      item.onclick = () => {
+        selectDeckNode(node);
+        closeDrawer();
+      };
+
+      wrapper.appendChild(item);
+
+      if (hasChildren && isExpanded) {
+        const childrenBox = document.createElement("div");
+        childrenBox.className = "mt-0.5 space-y-0.5";
+        node.children.forEach((child) => childrenBox.appendChild(renderNode(child, depth + 1)));
+        wrapper.appendChild(childrenBox);
       }
 
       return wrapper;
     }
 
-    treeNodes.forEach((rootNode) => {
-      containerEl.appendChild(createTreeNodeHTML(rootNode, true));
-    });
+    roots.forEach((root) => deckTreeContainer.appendChild(renderNode(root, 0)));
   }
 
-  function getAllCardsInSubtree(node) {
-    let cards = [...node.cards];
-    node.children.forEach((child) => {
-      cards = cards.concat(getAllCardsInSubtree(child));
-    });
-    return cards;
+  // =========================================================================
+  // 5. ALGORITHME QUIZLET : JE SAIS / JE NE SAIS PAS
+  // =========================================================================
+
+  function selectDeckNode(node) {
+    activeDeckName = node.fullName;
+    activeDeckCards = [...node.allCards];
+    activeDeckCardMap.clear();
+    activeDeckCards.forEach((c) => activeDeckCardMap.set(String(c.id), c));
+
+    headerDeckTitle.textContent = shortDeckLabel(activeDeckName);
+    headerDeckSubtitle.textContent = `${activeDeckCards.length} carte(s)`;
+
+    const saved = sessionsCache.get(activeDeckName);
+    restoreSessionStateForActiveDeck(saved || null);
+    refreshSidebarTree();
   }
 
-  function selectDeckByNode(node) {
-    currentDeckNode = node;
-    const subCards = getAllCardsInSubtree(node);
-    currentDeckNameEl.textContent = node.path;
-    currentCards = subCards;
-    currentIndex = 0;
-    renderCurrentCard();
-    renderExplorerTable();
+  function restoreSessionStateForActiveDeck(savedSession) {
+    knownIds = new Set();
+    unknownIds = new Set();
+    undoStack = [];
+    roundNumber = 1;
 
-    const rootNodes = buildTreeFromDecks(Array.from(parser.decks.values()));
-    renderDeckTree(rootNodes, deckTreeContainer);
-  }
-
-  // Mélanger les cartes
-  shuffleBtn.addEventListener("click", () => {
-    for (let i = currentCards.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [currentCards[i], currentCards[j]] = [currentCards[j], currentCards[i]];
+    if (savedSession) {
+      const validIds = new Set(activeDeckCards.map((c) => String(c.id)));
+      (savedSession.knownIds || []).forEach((id) => {
+        if (validIds.has(String(id))) knownIds.add(String(id));
+      });
+      (savedSession.unknownIds || []).forEach((id) => {
+        if (validIds.has(String(id)) && !knownIds.has(String(id))) {
+          unknownIds.add(String(id));
+        }
+      });
+      roundNumber = savedSession.roundNumber || 1;
     }
-    currentIndex = 0;
-    renderCurrentCard();
-    showStatus("Cartes mélangées !");
-  });
 
-  // --- Mode Révision (Flashcards) ---
+    // Construit la file du tour avec toutes les cartes NON connues
+    const remainingIds = activeDeckCards
+      .map((c) => String(c.id))
+      .filter((id) => !knownIds.has(id));
+
+    roundQueue = remainingIds;
+    roundIndex = 0;
+
+    if (activeDeckCards.length === 0) {
+      showStatus("Ce paquet ne contient aucune carte.", true);
+      return;
+    }
+
+    if (roundQueue.length === 0) {
+      showVictoryStage();
+    } else {
+      showCardStage();
+      renderCurrentCard();
+    }
+    updateProgressUI();
+  }
+
+  function showCardStage() {
+    stageCard.classList.remove("hidden");
+    studyControls.classList.remove("hidden");
+    stageRoundSummary.classList.add("hidden");
+    stageVictory.classList.add("hidden");
+  }
+
+  function showRoundSummaryStage() {
+    stageCard.classList.add("hidden");
+    studyControls.classList.add("hidden");
+    stageVictory.classList.add("hidden");
+    stageRoundSummary.classList.remove("hidden");
+
+    const remainingCount = activeDeckCards.length - knownIds.size;
+    summaryTitle.textContent = `Fin du tour ${roundNumber}`;
+    summarySubtitle.textContent =
+      remainingCount === 1
+        ? "Il ne reste plus qu'une seule carte à maîtriser !"
+        : `Les ${remainingCount} cartes non connues restent dans le paquet pour le prochain tour.`;
+    summaryKnown.textContent = String(knownIds.size);
+    summaryUnknown.textContent = String(remainingCount);
+    btnNextRound.textContent = `Réviser les ${remainingCount} carte${remainingCount > 1 ? "s" : ""} à revoir →`;
+  }
+
+  function showVictoryStage() {
+    stageCard.classList.add("hidden");
+    studyControls.classList.add("hidden");
+    stageRoundSummary.classList.add("hidden");
+    stageVictory.classList.remove("hidden");
+
+    victorySubtitle.textContent = `${activeDeckCards.length} sur ${activeDeckCards.length} cartes connues en ${roundNumber} tour${roundNumber > 1 ? "s" : ""} !`;
+
+    // Cherche le sous-paquet suivant s'il existe
+    const leafDecks = flatDeckList.filter((n) => n.children.length === 0 && n.allCards.length > 0);
+    const curIdx = leafDecks.findIndex((n) => n.fullName === activeDeckName);
+    const nextDeck = curIdx >= 0 && curIdx + 1 < leafDecks.length ? leafDecks[curIdx + 1] : null;
+
+    if (nextDeck) {
+      btnNextDeck.classList.remove("hidden");
+      btnNextDeck.textContent = `Suivant : ${nextDeck.name} →`;
+      btnNextDeck.onclick = () => selectDeckNode(nextDeck);
+    } else {
+      btnNextDeck.classList.add("hidden");
+    }
+  }
+
+  function updateProgressUI() {
+    const total = activeDeckCards.length;
+    const known = knownIds.size;
+    const unknown = unknownIds.size;
+    const pct = total > 0 ? Math.round((known / total) * 100) : 0;
+
+    globalProgressBar.style.width = `${pct}%`;
+    badgeRound.textContent = `Tour ${roundNumber}`;
+    badgeStep.textContent = roundQueue.length > 0 ? `${Math.min(roundIndex + 1, roundQueue.length)} / ${roundQueue.length}` : `${total} / ${total}`;
+    counterKnown.textContent = String(known);
+    counterTotal.textContent = String(total);
+    counterUnknown.textContent = String(unknown);
+    headerDeckSubtitle.textContent = `${known}/${total} connues (${pct}%)`;
+
+    btnUndo.disabled = undoStack.length === 0;
+  }
+
   function renderCurrentCard() {
-    isAnswerShown = false;
-    cardAnswerSection.classList.add("hidden");
-    ratingButtonsSection.classList.add("hidden");
-    showAnswerBtn.classList.remove("hidden");
+    if (roundIndex >= roundQueue.length) {
+      const remainingIds = activeDeckCards
+        .map((c) => String(c.id))
+        .filter((id) => !knownIds.has(id));
 
-    if (currentCards.length === 0) {
-      cardFrontEl.innerHTML = `<p class="text-gray-400 italic py-8">Aucune carte dans ce paquet.</p>`;
-      cardCounterEl.textContent = "0 / 0";
-      cardProgressBar.style.width = "0%";
-      cardTagsEl.innerHTML = "";
+      if (remainingIds.length === 0) {
+        showVictoryStage();
+      } else {
+        showRoundSummaryStage();
+      }
+      updateProgressUI();
       return;
     }
 
-    const card = currentCards[currentIndex];
+    const cardId = roundQueue[roundIndex];
+    const card = activeDeckCardMap.get(cardId);
+    if (!card) return;
+
     const rendered = parser.renderCard(card);
+    const frontHtml = swapSides ? rendered.back : rendered.front;
+    const backHtml = swapSides ? rendered.front : rendered.back;
 
-    if (!styleElement) {
-      styleElement = document.createElement("style");
-      document.head.appendChild(styleElement);
-    }
-    styleElement.textContent = rendered.css;
+    labelFront.textContent = swapSides ? "Réponse (inversé)" : "Question";
+    labelBack.textContent = swapSides ? "Question (inversé)" : "Réponse";
 
-    cardFrontEl.innerHTML = rendered.front || "<span class='italic text-gray-400'>[Recto vide]</span>";
-    cardBackEl.innerHTML = rendered.back || "<span class='italic text-gray-400'>[Verso vide]</span>";
+    // Remise à zéro instantanée du flip & swipe
+    isFlipped = false;
+    flashcardScene.classList.remove("is-flipped");
+    flashcardSwipeWrap.classList.remove("exit-left", "exit-right", "is-dragging");
+    flashcardSwipeWrap.style.transform = "";
+    stampKnow.style.opacity = "0";
+    stampDontKnow.style.opacity = "0";
 
-    const currentNumber = currentIndex + 1;
-    const total = currentCards.length;
-    cardCounterEl.textContent = `${currentNumber} / ${total}`;
-    cardProgressBar.style.width = `${(currentNumber / total) * 100}%`;
+    controlsFlipRow.classList.remove("hidden");
+    controlsAnswerRow.classList.add("hidden");
 
-    cardTagsEl.innerHTML = "";
-    if (card.note && card.note.tags.length > 0) {
-      card.note.tags.forEach((tag) => {
-        const span = document.createElement("span");
-        span.className = "inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300";
-        span.textContent = `#${tag}`;
-        cardTagsEl.appendChild(span);
-      });
-    }
+    cardFrontContent.innerHTML = frontHtml;
+    cardBackContent.innerHTML = backHtml;
 
-    cardContainer.scrollTop = 0;
-    triggerMathJax();
-  }
+    updateProgressUI();
 
-  function showAnswer() {
-    if (isAnswerShown) return;
-    isAnswerShown = true;
-
-    cardAnswerSection.classList.remove("hidden");
-    showAnswerBtn.classList.add("hidden");
-    ratingButtonsSection.classList.remove("hidden");
-    triggerMathJax();
-  }
-
-  function triggerMathJax() {
-    if (window.MathJax && typeof window.MathJax.typesetPromise === "function") {
-      const container = document.getElementById("card-container");
-      if (container) {
-        window.MathJax.typesetPromise([container]).catch((err) => console.warn("MathJax error:", err));
-      }
+    if (window.MathJax && window.MathJax.typesetPromise) {
+      window.MathJax.typesetPromise([cardFrontContent, cardBackContent]).catch(() => {});
     }
   }
 
-  function handleRating(rating) {
-    const currentCard = currentCards[currentIndex];
-    const cardId = currentCard ? currentCard.id : null;
-    statsTracker.recordReview(rating, cardId);
+  function flipCard() {
+    if (stageCard.classList.contains("hidden") || isAnimatingAnswer) return;
+    isFlipped = !isFlipped;
+    flashcardScene.classList.toggle("is-flipped", isFlipped);
 
-    if (cloudSync && cloudSync.user) {
-      cloudSync.pushStats(statsTracker.data);
-    }
-
-    updateHeaderGamification();
-    nextCard();
-    renderAnalyticsDashboard();
-
-    const rootNodes = buildTreeFromDecks(Array.from(parser.decks.values()));
-    renderDeckTree(rootNodes, deckTreeContainer);
-  }
-
-  function nextCard() {
-    if (currentIndex < currentCards.length - 1) {
-      currentIndex++;
-      renderCurrentCard();
+    if (isFlipped) {
+      controlsFlipRow.classList.add("hidden");
+      controlsAnswerRow.classList.remove("hidden");
     } else {
-      showStatus("Vous avez parcouru toutes les cartes de ce paquet ! 🎉");
+      controlsFlipRow.classList.remove("hidden");
+      controlsAnswerRow.classList.add("hidden");
     }
   }
 
-  function prevCard() {
-    if (currentIndex > 0) {
-      currentIndex--;
-      renderCurrentCard();
-    }
-  }
+  function answerCard(knewIt, viaSwipe = false) {
+    if (stageCard.classList.contains("hidden") || roundIndex >= roundQueue.length || isAnimatingAnswer) return;
 
-  showAnswerBtn.addEventListener("click", showAnswer);
-  prevCardBtn.addEventListener("click", prevCard);
-  nextCardBtn.addEventListener("click", nextCard);
+    isAnimatingAnswer = true;
+    const cardId = roundQueue[roundIndex];
 
-  if (openLearnBtn) {
-    openLearnBtn.addEventListener("click", async () => {
-      if (!currentCards || currentCards.length === 0) {
-        showStatus("Aucune carte à apprendre dans ce paquet !", true);
-        return;
-      }
-      const deckName = (currentDeckNode && currentDeckNode.path) || "Paquet Anki";
-
-      showStatus("Préparation du Mode Apprentissage...");
-
-      // Préparation des cartes avec rendu HTML, images et mathématiques
-      const learnCards = currentCards.map((card) => {
-        const rendered = parser.renderCard(card);
-        return {
-          id: card.id,
-          deckName: (card.deck && card.deck.name) || deckName,
-          front: rendered.front || "",
-          back: rendered.back || "",
-          css: rendered.css || "",
-          tags: (card.note && card.note.tags) || [],
-        };
-      });
-
-      const sessionPayload = {
-        deckName: deckName,
-        totalCards: learnCards.length,
-        timestamp: Date.now(),
-        cards: learnCards,
-      };
-
-      try {
-        // Enregistrement dans IndexedDB (capacité illimitée, sans blocage de quota)
-        await learnStore.setActiveDeck(sessionPayload);
-        try { localStorage.removeItem("anki_learn_active_deck"); } catch (e) {}
-        window.open("learn.html", "_blank");
-      } catch (err) {
-        console.error("Erreur préparation session apprentissage :", err);
-        showStatus("Impossible d'ouvrir le Mode Apprentissage : " + err.message, true);
-      }
+    // Empile pour l'annulation (Undo)
+    undoStack.push({
+      cardId,
+      prevKnown: knownIds.has(cardId),
+      prevUnknown: unknownIds.has(cardId),
+      prevIndex: roundIndex,
     });
+
+    if (knewIt) {
+      knownIds.add(cardId);
+      unknownIds.delete(cardId);
+    } else {
+      unknownIds.add(cardId);
+      knownIds.delete(cardId);
+    }
+
+    // Animation de sortie fluide
+    flashcardSwipeWrap.classList.remove("is-dragging");
+    flashcardSwipeWrap.classList.add(knewIt ? "exit-right" : "exit-left");
+    if (!viaSwipe) {
+      (knewIt ? stampKnow : stampDontKnow).style.opacity = "1";
+    }
+
+    saveActiveSession();
+
+    setTimeout(() => {
+      roundIndex += 1;
+      isAnimatingAnswer = false;
+      renderCurrentCard();
+    }, 200);
   }
 
-  document.querySelector(".rating-1")?.addEventListener("click", () => handleRating(1));
-  document.querySelector(".rating-2")?.addEventListener("click", () => handleRating(2));
-  document.querySelector(".rating-3")?.addEventListener("click", () => handleRating(3));
-  document.querySelector(".rating-4")?.addEventListener("click", () => handleRating(4));
+  function undoLastAnswer() {
+    if (undoStack.length === 0 || isAnimatingAnswer) return;
+    const last = undoStack.pop();
 
-  // --- Raccourcis Clavier Ergonomiques ---
-  window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
-    if (mainAppSection.classList.contains("hidden")) return;
-    if (viewStudy.classList.contains("hidden")) return;
+    if (last.prevKnown) knownIds.add(last.cardId);
+    else knownIds.delete(last.cardId);
 
-    if (e.code === "Space") {
-      e.preventDefault();
-      if (!isAnswerShown) showAnswer();
-      else nextCard();
-    } else if (e.code === "ArrowRight") {
-      nextCard();
-    } else if (e.code === "ArrowLeft") {
-      prevCard();
-    } else if (isAnswerShown) {
-      if (e.code === "Digit1") handleRating(1);
-      else if (e.code === "Digit2") handleRating(2);
-      else if (e.code === "Digit3") handleRating(3);
-      else if (e.code === "Digit4") handleRating(4);
+    if (last.prevUnknown) unknownIds.add(last.cardId);
+    else unknownIds.delete(last.cardId);
+
+    roundIndex = last.prevIndex;
+    showCardStage();
+    renderCurrentCard();
+    saveActiveSession();
+    showStatus("Dernière réponse annulée.");
+  }
+
+  function startNextRound() {
+    const remainingIds = activeDeckCards
+      .map((c) => String(c.id))
+      .filter((id) => !knownIds.has(id));
+
+    if (remainingIds.length === 0) {
+      showVictoryStage();
+      return;
+    }
+
+    roundNumber += 1;
+    roundQueue = shuffleArray(remainingIds);
+    roundIndex = 0;
+    undoStack = [];
+
+    showCardStage();
+    renderCurrentCard();
+    saveActiveSession();
+  }
+
+  async function restartActiveDeck() {
+    if (!activeDeckName) return;
+    knownIds.clear();
+    unknownIds.clear();
+    roundNumber = 1;
+    undoStack = [];
+    roundQueue = activeDeckCards.map((c) => String(c.id));
+    roundIndex = 0;
+
+    showCardStage();
+    renderCurrentCard();
+    await saveActiveSession();
+    showStatus("Paquet réinitialisé !");
+  }
+
+  // --- Boutons & Interactions ---
+  btnFlip?.addEventListener("click", flipCard);
+  btnKnow?.addEventListener("click", () => answerCard(true));
+  btnDontKnow?.addEventListener("click", () => answerCard(false));
+  btnUndo?.addEventListener("click", undoLastAnswer);
+  btnNextRound?.addEventListener("click", startNextRound);
+  btnRestartDeck?.addEventListener("click", restartActiveDeck);
+
+  btnSwapSides?.addEventListener("click", () => {
+    swapSides = !swapSides;
+    swapLabel.textContent = swapSides ? "Inversé ✓" : "Inverser";
+    btnSwapSides.classList.toggle("text-blue-600", swapSides);
+    btnSwapSides.classList.toggle("dark:text-blue-400", swapSides);
+    if (!stageCard.classList.contains("hidden")) {
+      renderCurrentCard();
     }
   });
 
-  // --- Explorateur de cartes (Table) ---
-  function renderExplorerTable() {
-    cardsTableBody.innerHTML = "";
-    const filter = (searchInput.value || "").toLowerCase().trim();
+  btnShuffle?.addEventListener("click", () => {
+    if (roundIndex >= roundQueue.length) return;
+    const donePart = roundQueue.slice(0, roundIndex);
+    const todoPart = shuffleArray(roundQueue.slice(roundIndex));
+    roundQueue = [...donePart, ...todoPart];
+    renderCurrentCard();
+    showStatus("Cartes restantes mélangées 🔀");
+  });
 
-    const filteredCards = currentCards.filter((card) => {
-      if (!filter) return true;
-      const flds = (card.note?.rawFields || []).join(" ").toLowerCase();
-      const tags = (card.note?.tags || []).join(" ").toLowerCase();
-      return flds.includes(filter) || tags.includes(filter);
-    });
+  btnResetProgress?.addEventListener("click", () => {
+    if (confirm("Réinitialiser toute ta progression sur ce paquet ?")) {
+      restartActiveDeck();
+    }
+  });
 
-    explorerCardCount.textContent = `${filteredCards.length} carte(s) affichée(s)`;
+  // =========================================================================
+  // 6. GESTES TACTILES (TAP POUR RETOURNER + SWIPE DROITE/GAUCHE)
+  // =========================================================================
 
-    filteredCards.slice(0, 100).forEach((card, idx) => {
-      const rendered = parser.renderCard(card);
-      const tr = document.createElement("tr");
-      tr.className = "hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer border-b border-slate-200 dark:border-slate-800 transition-colors";
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragDeltaX = 0;
+  let isDragging = false;
+  let isHorizontalDrag = false;
+  let pointerActive = false;
 
-      const frontClean = stripHtml(rendered.front);
-      const backClean = stripHtml(rendered.back);
-      const tagsStr = (card.note?.tags || []).join(", ") || "-";
+  flashcardInner.addEventListener("pointerdown", (e) => {
+    // Ne capture pas si on clique sur un bouton/audio/lien dans la carte
+    if (e.target.closest("button, a, audio, video, input")) return;
+    pointerActive = true;
+    isDragging = false;
+    isHorizontalDrag = false;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragDeltaX = 0;
+  });
 
-      tr.innerHTML = `
-        <td class="py-3 px-3 text-xs font-mono text-slate-400">${idx + 1}</td>
-        <td class="py-3 px-4 text-sm font-medium text-slate-800 dark:text-slate-200 max-w-xs truncate">${frontClean}</td>
-        <td class="py-3 px-4 text-sm text-slate-600 dark:text-slate-400 max-w-xs truncate">${backClean}</td>
-        <td class="py-3 px-4 text-xs text-slate-500">${tagsStr}</td>
-      `;
+  window.addEventListener("pointermove", (e) => {
+    if (!pointerActive || isAnimatingAnswer) return;
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
 
-      tr.addEventListener("click", () => {
-        const foundIdx = currentCards.findIndex((c) => c.id === card.id);
-        if (foundIdx !== -1) {
-          currentIndex = foundIdx;
-          switchTab("study");
-          renderCurrentCard();
-        }
-      });
-
-      cardsTableBody.appendChild(tr);
-    });
-  }
-
-  searchInput.addEventListener("input", renderExplorerTable);
-
-  function stripHtml(html) {
-    if (!html) return "";
-    const cleanHtml = html
-      .replace(/<script[\s\S]*?<\/script>/gi, "")
-      .replace(/<style[\s\S]*?<\/style>/gi, "");
-    const tmp = document.createElement("div");
-    tmp.innerHTML = cleanHtml;
-    return tmp.textContent || tmp.innerText || "";
-  }
-
-  // --- Statistiques globales & Analytics ---
-  function updateGlobalStats(result) {
-    statDeckCount.textContent = result.decks.length;
-    statCardCount.textContent = result.totalCards;
-    statNoteCount.textContent = result.totalNotes;
-    statMediaCount.textContent = result.totalMedia;
-
-    const allTags = new Set();
-    for (const note of parser.notes.values()) {
-      note.tags.forEach((t) => allTags.add(t));
+    if (!isDragging && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+      isDragging = true;
+      isHorizontalDrag = Math.abs(dx) > Math.abs(dy);
+      if (isHorizontalDrag) {
+        flashcardSwipeWrap.classList.add("is-dragging");
+      }
     }
 
-    statTagsContainer.innerHTML = "";
-    if (allTags.size === 0) {
-      statTagsContainer.innerHTML = "<span class='text-sm text-gray-400'>Aucun tag trouvé.</span>";
-    } else {
-      allTags.forEach((tag) => {
-        const badge = document.createElement("span");
-        badge.className = "px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300";
-        badge.textContent = `#${tag}`;
-        statTagsContainer.appendChild(badge);
-      });
+    if (isDragging && isHorizontalDrag) {
+      dragDeltaX = dx;
+      const rotate = Math.max(-14, Math.min(14, dx * 0.05));
+      flashcardSwipeWrap.style.transform = `translateX(${dx}px) rotate(${rotate}deg)`;
+
+      const progress = Math.min(1, Math.abs(dx) / 95);
+      if (dx > 0) {
+        stampKnow.style.opacity = String(progress);
+        stampDontKnow.style.opacity = "0";
+      } else {
+        stampDontKnow.style.opacity = String(progress);
+        stampKnow.style.opacity = "0";
+      }
     }
+  });
 
-    renderAnalyticsDashboard();
-  }
+  function handlePointerRelease() {
+    if (!pointerActive) return;
+    pointerActive = false;
 
-  function renderAnalyticsDashboard() {
-    if (dashStreak) dashStreak.textContent = `${statsTracker.data.streak} jour(s)`;
-    if (dashAccuracy) dashAccuracy.textContent = `${statsTracker.getAccuracyRate()}%`;
-    
-    const dashTotalCards = document.getElementById("dash-total-cards");
-    if (dashTotalCards) dashTotalCards.textContent = parser.cards ? parser.cards.length : 0;
-
-    renderRootDecksStats();
-    renderHeatmap();
-    renderCharts();
-  }
-
-  function renderRootDecksStats() {
-    const container = document.getElementById("root-decks-stats-container");
-    const countEl = document.getElementById("root-decks-count");
-    if (!container) return;
-
-    container.innerHTML = "";
-    if (!parser || !parser.decks || parser.decks.size === 0) {
-      container.innerHTML = "<span class='text-xs text-slate-400 italic'>Aucun paquet chargé.</span>";
-      if (countEl) countEl.textContent = "0 paquet(s) racine";
+    if (!isDragging) {
+      // Simple clic / tap -> retourne la carte
+      flipCard();
       return;
     }
 
-    const decks = Array.from(parser.decks.values());
-    const rootNodes = buildTreeFromDecks(decks);
-
-    if (countEl) countEl.textContent = `${rootNodes.length} paquet(s) racine`;
-
-    rootNodes.forEach((rootNode) => {
-      const rootCards = getAllCardsInSubtree(rootNode);
-      const totalCards = rootCards.length;
-
-      let aRevoir = 0;   // 1
-      let difficile = 0; // 2
-      let correct = 0;   // 3
-      let facile = 0;    // 4
-      let nonRevise = 0; // 0
-
-      rootCards.forEach((c) => {
-        const r = statsTracker.data.cardRatings ? statsTracker.data.cardRatings[c.id] : 0;
-        if (r === 1) aRevoir++;
-        else if (r === 2) difficile++;
-        else if (r === 3) correct++;
-        else if (r === 4) facile++;
-        else nonRevise++;
-      });
-
-      const knownCount = correct + facile;
-      const remainingCount = totalCards - knownCount;
-      const knownPct = totalCards > 0 ? Math.round((knownCount / totalCards) * 100) : 0;
-
-      // Segments de la barre visuelle
-      const pctRevoir = totalCards > 0 ? (aRevoir / totalCards) * 100 : 0;
-      const pctDiff = totalCards > 0 ? (difficile / totalCards) * 100 : 0;
-      const pctCorr = totalCards > 0 ? (correct / totalCards) * 100 : 0;
-      const pctFacile = totalCards > 0 ? (facile / totalCards) * 100 : 0;
-      const pctNonRev = totalCards > 0 ? (nonRevise / totalCards) * 100 : 0;
-
-      const cardDiv = document.createElement("div");
-      cardDiv.className = "p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50 space-y-3";
-
-      cardDiv.innerHTML = `
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div class="flex items-center space-x-2">
-            <span class="text-base">📁</span>
-            <span class="font-bold text-slate-900 dark:text-white text-sm">${rootNode.name}</span>
-            <span class="text-xs text-slate-500 font-mono">(${totalCards} carte${totalCards > 1 ? "s" : ""})</span>
-          </div>
-          <div class="flex items-center space-x-2 text-xs font-semibold">
-            <span class="px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50">
-              🟢 ${knownCount} connues (${knownPct}%)
-            </span>
-            <span class="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
-              🔄 ${remainingCount} à réviser
-            </span>
-          </div>
-        </div>
-
-        <!-- Barre de répartition multi-segment -->
-        <div class="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-700 flex overflow-hidden shadow-inner" title="Répartition des cartes">
-          ${pctRevoir > 0 ? `<div style="width: ${pctRevoir}%" class="bg-red-500" title="À revoir : ${aRevoir}"></div>` : ""}
-          ${pctDiff > 0 ? `<div style="width: ${pctDiff}%" class="bg-amber-500" title="Difficile : ${difficile}"></div>` : ""}
-          ${pctCorr > 0 ? `<div style="width: ${pctCorr}%" class="bg-blue-500" title="Correct : ${correct}"></div>` : ""}
-          ${pctFacile > 0 ? `<div style="width: ${pctFacile}%" class="bg-emerald-500" title="Facile : ${facile}"></div>` : ""}
-          ${pctNonRev > 0 ? `<div style="width: ${pctNonRev}%" class="bg-slate-300 dark:bg-slate-600" title="Non révisées : ${nonRevise}"></div>` : ""}
-        </div>
-
-        <!-- Détail chiffré de la répartition -->
-        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
-          <div class="flex items-center space-x-1.5 p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-            <span class="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span>
-            <span class="text-slate-600 dark:text-slate-400">À revoir:</span>
-            <span class="font-bold text-slate-900 dark:text-white ml-auto">${aRevoir}</span>
-          </div>
-          <div class="flex items-center space-x-1.5 p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-            <span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span>
-            <span class="text-slate-600 dark:text-slate-400">Difficile:</span>
-            <span class="font-bold text-slate-900 dark:text-white ml-auto">${difficile}</span>
-          </div>
-          <div class="flex items-center space-x-1.5 p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-            <span class="w-2.5 h-2.5 rounded-full bg-blue-500 inline-block"></span>
-            <span class="text-slate-600 dark:text-slate-400">Correct:</span>
-            <span class="font-bold text-slate-900 dark:text-white ml-auto">${correct}</span>
-          </div>
-          <div class="flex items-center space-x-1.5 p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-            <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span>
-            <span class="text-slate-600 dark:text-slate-400">Facile:</span>
-            <span class="font-bold text-slate-900 dark:text-white ml-auto">${facile}</span>
-          </div>
-          <div class="flex items-center space-x-1.5 p-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-            <span class="w-2.5 h-2.5 rounded-full bg-slate-300 dark:bg-slate-600 inline-block"></span>
-            <span class="text-slate-600 dark:text-slate-400">Non révisées:</span>
-            <span class="font-bold text-slate-900 dark:text-white ml-auto">${nonRevise}</span>
-          </div>
-        </div>
-      `;
-
-      container.appendChild(cardDiv);
-    });
-  }
-
-  function renderHeatmap() {
-    const container = document.getElementById("retention-heatmap");
-    const totalLabel = document.getElementById("heatmap-total-reviews");
-    if (!container) return;
-
-    container.innerHTML = "";
-    const days = 60;
-    let totalCount = 0;
-
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86400000);
-      const dateStr = d.toISOString().split("T")[0];
-      const count = statsTracker.data.dailyActivity[dateStr] || 0;
-      totalCount += count;
-
-      let levelClass = "heatmap-level-0";
-      if (count >= 20) levelClass = "heatmap-level-4";
-      else if (count >= 10) levelClass = "heatmap-level-3";
-      else if (count >= 5) levelClass = "heatmap-level-2";
-      else if (count >= 1) levelClass = "heatmap-level-1";
-
-      const cell = document.createElement("div");
-      cell.className = `heatmap-cell ${levelClass}`;
-      cell.title = `${d.toLocaleDateString("fr-FR")} : ${count} révision(s)`;
-      container.appendChild(cell);
-    }
-
-    if (totalLabel) {
-      totalLabel.textContent = `${totalCount} révision(s) sur les 60 derniers jours`;
-    }
-  }
-
-  function renderCharts() {
-    const ctxRatings = document.getElementById("chart-ratings");
-    if (ctxRatings && typeof Chart !== "undefined") {
-      if (chartRatingsInstance) chartRatingsInstance.destroy();
-
-      const r = statsTracker.data.ratings;
-      chartRatingsInstance = new Chart(ctxRatings, {
-        type: 'doughnut',
-        data: {
-          labels: ['À revoir', 'Difficile', 'Correct', 'Facile'],
-          datasets: [{
-            data: [r[1] || 0, r[2] || 0, r[3] || 0, r[4] || 0],
-            backgroundColor: ['#ef4444', '#f59e0b', '#3b82f6', '#10b981'],
-            borderWidth: 2
-          }]
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { position: 'bottom', labels: { boxWidth: 12, padding: 15 } }
-          }
-        }
-      });
-    }
-
-    const ctxActivity = document.getElementById("chart-activity");
-    if (ctxActivity && typeof Chart !== "undefined") {
-      if (chartActivityInstance) chartActivityInstance.destroy();
-
-      const last7Days = [];
-      const counts = [];
-      for (let i = 6; i >= 0; i--) {
-        const d = new Date(Date.now() - i * 86400000);
-        const dStr = d.toISOString().split("T")[0];
-        const dayLabel = d.toLocaleDateString("fr-FR", { weekday: 'short', day: 'numeric' });
-        last7Days.push(dayLabel);
-        counts.push(statsTracker.data.dailyActivity[dStr] || 0);
+    if (isHorizontalDrag) {
+      flashcardSwipeWrap.classList.remove("is-dragging");
+      if (dragDeltaX > 85) {
+        answerCard(true, true);
+      } else if (dragDeltaX < -85) {
+        answerCard(false, true);
+      } else {
+        // Retour élastique au centre
+        flashcardSwipeWrap.style.transform = "";
+        stampKnow.style.opacity = "0";
+        stampDontKnow.style.opacity = "0";
       }
-
-      chartActivityInstance = new Chart(ctxActivity, {
-        type: 'bar',
-        data: {
-          labels: last7Days,
-          datasets: [{
-            label: 'Cartes révisées',
-            data: counts,
-            backgroundColor: '#3b82f6',
-            borderRadius: 6
-          }]
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          scales: {
-            y: { beginAtZero: true, ticks: { stepSize: 1 } }
-          },
-          plugins: {
-            legend: { display: false }
-          }
-        }
-      });
     }
   }
 
-  // --- Gestion des Onglets ---
-  function switchTab(tabName) {
-    [tabStudy, tabExplorer, tabStats].forEach((tab) => {
-      tab.classList.remove("text-blue-600", "dark:text-blue-400", "border-b-2", "border-blue-600", "dark:border-blue-400", "font-semibold");
-      tab.classList.add("text-slate-600", "dark:text-slate-400");
-    });
-    [viewStudy, viewExplorer, viewStats].forEach((v) => v.classList.add("hidden"));
+  window.addEventListener("pointerup", handlePointerRelease);
+  window.addEventListener("pointercancel", handlePointerRelease);
 
-    if (tabName === "study") {
-      tabStudy.classList.add("text-blue-600", "dark:text-blue-400", "border-b-2", "border-blue-600", "dark:border-blue-400", "font-semibold");
-      tabStudy.classList.remove("text-slate-600", "dark:text-slate-400");
-      viewStudy.classList.remove("hidden");
-    } else if (tabName === "explorer") {
-      tabExplorer.classList.add("text-blue-600", "dark:text-blue-400", "border-b-2", "border-blue-600", "dark:border-blue-400", "font-semibold");
-      tabExplorer.classList.remove("text-slate-600", "dark:text-slate-400");
-      viewExplorer.classList.remove("hidden");
-      renderExplorerTable();
-    } else if (tabName === "stats") {
-      tabStats.classList.add("text-blue-600", "dark:text-blue-400", "border-b-2", "border-blue-600", "dark:border-blue-400", "font-semibold");
-      tabStats.classList.remove("text-slate-600", "dark:text-slate-400");
-      viewStats.classList.remove("hidden");
-      renderAnalyticsDashboard();
+  // =========================================================================
+  // 7. RACCOURCIS CLAVIER (DESKTOP)
+  // =========================================================================
+
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    if (studyView.classList.contains("hidden")) return;
+
+    if (!stageRoundSummary.classList.contains("hidden")) {
+      if (e.code === "Space" || e.code === "Enter") {
+        e.preventDefault();
+        startNextRound();
+      }
+      return;
     }
-  }
 
-  tabStudy.addEventListener("click", () => switchTab("study"));
-  tabExplorer.addEventListener("click", () => switchTab("explorer"));
-  tabStats.addEventListener("click", () => switchTab("stats"));
+    if (!stageVictory.classList.contains("hidden")) {
+      if (e.code === "Enter" && !btnNextDeck.classList.contains("hidden")) {
+        e.preventDefault();
+        btnNextDeck.click();
+      }
+      return;
+    }
+
+    if (e.code === "Space" || e.code === "ArrowUp" || e.code === "ArrowDown") {
+      e.preventDefault();
+      flipCard();
+    } else if (e.code === "ArrowLeft" || e.key === "1") {
+      e.preventDefault();
+      answerCard(false);
+    } else if (e.code === "ArrowRight" || e.key === "2") {
+      e.preventDefault();
+      answerCard(true);
+    } else if (e.key === "z" || e.key === "Z") {
+      e.preventDefault();
+      undoLastAnswer();
+    }
+  });
+
+  // =========================================================================
+  // 8. DÉMARRAGE INITIAL
+  // =========================================================================
+
+  await loadAllLocalSessions();
+  await renderLibraryList();
+  initCloudSyncUI();
+
+  // Charge automatiquement le dernier paquet enregistré dans IndexedDB s'il existe
+  try {
+    const savedPackages = await libraryStore.getAllPackages();
+    if (savedPackages.length > 0) {
+      const latest = savedPackages.sort((a, b) => b.timestamp - a.timestamp)[0];
+      await loadApkgBuffer(latest.buffer, latest.name);
+    }
+  } catch (e) {
+    console.warn("Erreur au chargement initial de la bibliothèque :", e);
+  }
 });
