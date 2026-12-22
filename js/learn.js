@@ -67,11 +67,30 @@ document.addEventListener("DOMContentLoaded", () => {
   let roundLearningCount = 0;
 
   const learnStore = new LearnStore();
+  const cloudSync = typeof CloudSyncManager !== "undefined" ? new CloudSyncManager() : null;
+
+  async function initCloudSyncBriefly() {
+    if (!cloudSync || !cloudSync.isConfigured()) return;
+    const ok = await cloudSync.init();
+    if (!ok) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      cloudSync.onAuthChange(() => done());
+      setTimeout(done, 1500);
+    });
+  }
 
   // --- 1. Initialisation ---
   initApp();
 
   async function initApp() {
+    await initCloudSyncBriefly();
     // 1. Récupération des données du paquet (IndexedDB en priorité sans limite de quota, fallback localStorage)
     let activePayload = null;
     try {
@@ -140,17 +159,31 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // --- 2. Gestion de la persistance de session ---
   async function loadSavedSession() {
+    let localSession = null;
     try {
       const dbSession = await learnStore.getSession(deckName);
-      if (dbSession) return dbSession;
+      if (dbSession) localSession = dbSession;
     } catch (e) {}
 
-    try {
-      const raw = localStorage.getItem(sessionKey);
-      return raw ? JSON.parse(raw) : null;
-    } catch (e) {
-      return null;
+    if (!localSession) {
+      try {
+        const raw = localStorage.getItem(sessionKey);
+        if (raw) localSession = JSON.parse(raw);
+      } catch (e) {}
     }
+
+    // Si connecté au Cloud Firebase, compare avec la session la plus récente dans Firestore
+    if (cloudSync && cloudSync.user) {
+      try {
+        const cloudSession = await cloudSync.pullSession(deckName);
+        if (cloudSession && (!localSession || (cloudSession.lastUpdated || 0) > (localSession.lastUpdated || 0))) {
+          await learnStore.saveSession(deckName, cloudSession).catch(() => {});
+          return cloudSession;
+        }
+      } catch (e) {}
+    }
+
+    return localSession;
   }
 
   function hasActiveProgress(session) {
@@ -193,6 +226,11 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       localStorage.setItem(sessionKey, JSON.stringify(sessionData));
     } catch (e) {}
+
+    // 3. Synchronisation Cloud Firebase (si connecté)
+    if (cloudSync && cloudSync.user) {
+      cloudSync.pushSession(deckName, sessionData).catch(() => {});
+    }
   }
 
   function showResumeBanner(savedSession) {
@@ -223,6 +261,9 @@ document.addEventListener("DOMContentLoaded", () => {
       resumeBanner.classList.add("hidden");
       try { await learnStore.deleteSession(deckName); } catch(e) {}
       try { localStorage.removeItem(sessionKey); } catch(e) {}
+      if (cloudSync && cloudSync.user) {
+        cloudSync.deleteSession(deckName).catch(() => {});
+      }
       startNewSession();
     };
   }
@@ -456,6 +497,9 @@ document.addEventListener("DOMContentLoaded", () => {
   btnVictoryRestart.addEventListener("click", async () => {
     try { await learnStore.deleteSession(deckName); } catch(e) {}
     try { localStorage.removeItem(sessionKey); } catch(e) {}
+    if (cloudSync && cloudSync.user) {
+      cloudSync.deleteSession(deckName).catch(() => {});
+    }
     startNewSession();
   });
 

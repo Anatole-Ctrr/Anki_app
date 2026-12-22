@@ -92,6 +92,17 @@ class LearnStore {
     });
   }
 
+  async getAllSessions() {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction("sessions", "readonly");
+      const store = tx.objectStore("sessions");
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = (e) => reject(e.target.error);
+    });
+  }
+
   async deleteSession(deckName) {
     await this.init();
     return new Promise((resolve, reject) => {

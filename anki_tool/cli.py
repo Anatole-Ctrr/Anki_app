@@ -64,6 +64,11 @@ def cmd_extract_media(args):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Outil d'inspection et manipulation Anki (.apkg)")
     subparsers = parser.add_subparsers(dest="command", required=True)
 

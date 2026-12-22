@@ -55,6 +55,12 @@
   <script src="js/library_store.js"></script>
   <!-- Stockage persistant IndexedDB pour le Mode Apprentissage -->
   <script src="js/learn_store.js"></script>
+  <!-- Firebase SDK (Auth + Firestore) pour la synchronisation PC <-> Téléphone -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+  <script src="js/firebase_config.js"></script>
+  <script src="js/cloud_sync.js"></script>
 </head>
 <body class="bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 min-h-full flex flex-col font-sans antialiased">
 
@@ -80,7 +86,14 @@
       </div>
 
       <!-- Actions de navigation (affichées après chargement) -->
-      <div id="header-actions" class="flex items-center space-x-3">
+      <div id="header-actions" class="flex items-center space-x-2 sm:space-x-3">
+        <span id="cloud-sync-badge" class="hidden md:inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-600" title="État de la synchronisation Cloud">
+          <span id="cloud-sync-dot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+          <span id="cloud-sync-text">Local</span>
+        </span>
+        <button id="cloud-auth-btn" class="text-xs font-semibold px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition-colors inline-flex items-center gap-1.5 cursor-pointer" title="Synchroniser votre progression entre PC et téléphone via Google">
+          ☁️ Synchro Google
+        </button>
         <button id="toggle-library-btn" class="hidden sm:inline-flex text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-600 transition-colors items-center gap-1.5">
           📂 Ma Bibliothèque (<span id="library-count-badge">0</span>)
         </button>
@@ -119,9 +132,17 @@
         <p class="text-sm text-slate-500 dark:text-slate-400 mb-5">
           ou cliquez pour parcourir vos dossiers
         </p>
-        <label for="file-input" class="inline-flex items-center justify-center px-5 py-2.5 rounded-xl font-medium text-sm text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-sm cursor-pointer">
-          Sélectionner un paquet .apkg
-        </label>
+        <div class="flex flex-wrap items-center justify-center gap-3">
+          <label for="file-input" class="inline-flex items-center justify-center px-5 py-2.5 rounded-xl font-medium text-sm text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-sm cursor-pointer">
+            📁 Sélectionner un paquet .apkg
+          </label>
+          <button id="load-vocab-btn" type="button" class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-medium text-sm text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 transition-colors shadow-sm cursor-pointer">
+            🇬🇧 Vocabulaire Anglais (206 cartes)
+          </button>
+          <button id="load-demo-btn" type="button" class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-medium text-sm text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600 transition-colors shadow-sm cursor-pointer">
+            ✨ Démo Web
+          </button>
+        </div>
         <input type="file" id="file-input" accept=".apkg" class="hidden">
       </div>
     </section>
@@ -410,6 +431,26 @@
     </section>
 
   </main>
+
+  <!-- Modal Configuration Firebase (affichée si js/firebase_config.js n'est pas encore rempli) -->
+  <div id="firebase-config-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl max-w-lg w-full p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
+          ☁️ Configurer la synchronisation Firebase
+        </h3>
+        <button id="btn-close-firebase-modal" type="button" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg font-bold px-2">✕</button>
+      </div>
+      <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+        Pour synchroniser votre progression entre PC et téléphone, collez l'objet JSON <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">firebaseConfig</code> de votre projet Firebase ci-dessous (ou renseignez-le directement dans <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">js/firebase_config.js</code>). Voir <code class="bg-slate-100 dark:bg-slate-700 px-1 rounded">FIREBASE_SETUP.md</code> pour le guide en 3 minutes.
+      </p>
+      <textarea id="firebase-config-input" rows="7" placeholder='{"apiKey": "...", "authDomain": "...", "projectId": "...", "appId": "..."}' class="w-full p-3 text-xs font-mono rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"></textarea>
+      <div class="flex items-center justify-end gap-2">
+        <button id="btn-cancel-firebase-modal" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700">Annuler</button>
+        <button id="btn-save-firebase-config" type="button" class="px-4 py-2 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-sm">Enregistrer & Connecter</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Notification Toast -->
   <div id="status-toast" class="hidden opacity-0"></div>

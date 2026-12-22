@@ -30,6 +30,20 @@ class StatsTracker {
   }
 
   save() {
+    this.data.updatedAt = Date.now();
+    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.data));
+  }
+
+  replaceData(newData) {
+    if (!newData || typeof newData !== "object") return;
+    this.data = {
+      streak: newData.streak || 0,
+      lastActiveDate: newData.lastActiveDate || null,
+      ratings: newData.ratings || { 1: 0, 2: 0, 3: 0, 4: 0 },
+      cardRatings: newData.cardRatings || {},
+      dailyActivity: newData.dailyActivity || {},
+      updatedAt: newData.updatedAt || Date.now(),
+    };
     localStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.data));
   }
 
@@ -81,6 +95,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const statsTracker = new StatsTracker();
   const libraryStore = new LibraryStore();
   const learnStore = new LearnStore();
+  const cloudSync = typeof CloudSyncManager !== "undefined" ? new CloudSyncManager() : null;
 
   // Pré-chargement silencieux en arrière-plan du moteur SQLite WebAssembly (accélère le premier import)
   parser.initSql().catch((err) => {
@@ -91,6 +106,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const dropZone = document.getElementById("drop-zone");
   const fileInput = document.getElementById("file-input");
   const loadDemoBtn = document.getElementById("load-demo-btn");
+  const loadVocabBtn = document.getElementById("load-vocab-btn");
   const uploadSection = document.getElementById("upload-section");
   const mainAppSection = document.getElementById("main-app-section");
   const statusToast = document.getElementById("status-toast");
@@ -160,6 +176,137 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // --- Chargement de la bibliothèque IndexedDB au démarrage ---
   await loadLibraryFromStorage();
+
+  // --- Initialisation de la Synchronisation Cloud (Firebase) ---
+  initCloudSyncUI();
+
+  function initCloudSyncUI() {
+    const authBtn = document.getElementById("cloud-auth-btn");
+    const syncBadge = document.getElementById("cloud-sync-badge");
+    const syncDot = document.getElementById("cloud-sync-dot");
+    const syncText = document.getElementById("cloud-sync-text");
+    const modal = document.getElementById("firebase-config-modal");
+    const configInput = document.getElementById("firebase-config-input");
+    const btnCloseModal = document.getElementById("btn-close-firebase-modal");
+    const btnCancelModal = document.getElementById("btn-cancel-firebase-modal");
+    const btnSaveConfig = document.getElementById("btn-save-firebase-config");
+
+    if (!cloudSync || !authBtn) return;
+
+    const updateSyncBadge = (state, msg) => {
+      if (!syncBadge || !syncDot || !syncText) return;
+      syncBadge.classList.remove("hidden");
+      syncDot.className = "w-2 h-2 rounded-full";
+      if (state === "synced" || state === "connected") {
+        syncDot.classList.add("bg-emerald-500");
+        syncText.textContent = "Cloud synchronisé";
+      } else if (state === "syncing") {
+        syncDot.classList.add("bg-amber-500", "animate-pulse");
+        syncText.textContent = "Synchro...";
+      } else if (state === "error") {
+        syncDot.classList.add("bg-red-500");
+        syncText.textContent = "Erreur Cloud";
+      } else {
+        syncDot.classList.add("bg-slate-400");
+        syncText.textContent = "Local";
+      }
+      if (msg) syncBadge.title = msg;
+    };
+
+    const refreshAllProgressUI = () => {
+      updateHeaderGamification();
+      if (parser.decks && parser.decks.size > 0) {
+        const rootNodes = buildTreeFromDecks(Array.from(parser.decks.values()));
+        renderDeckTree(rootNodes, deckTreeContainer);
+        renderAnalyticsDashboard();
+      }
+    };
+
+    cloudSync.onStatusChange(updateSyncBadge);
+
+    cloudSync.onAuthChange(async (user) => {
+      if (user) {
+        const shortName = user.displayName ? user.displayName.split(" ")[0] : (user.email || "Compte");
+        authBtn.textContent = `☁️ ${shortName} (Déconnexion)`;
+        authBtn.classList.remove("bg-blue-50", "text-blue-700", "border-blue-200");
+        authBtn.classList.add("bg-emerald-50", "dark:bg-emerald-900/30", "text-emerald-700", "dark:text-emerald-300", "border-emerald-200", "dark:border-emerald-800");
+
+        // 1. Synchroniser les statistiques globales + évaluations
+        const merged = await cloudSync.pullAndMergeStats(statsTracker.data);
+        statsTracker.replaceData(merged);
+        refreshAllProgressUI();
+
+        // 2. Synchroniser toutes les sessions Quizlet
+        await cloudSync.syncAllSessions(learnStore);
+
+        // 3. Écouter les mises à jour en temps réel depuis un autre appareil
+        cloudSync.subscribeStats((remoteData) => {
+          const updated = cloudSync.mergeStats(statsTracker.data, remoteData);
+          statsTracker.replaceData(updated);
+          refreshAllProgressUI();
+        });
+      } else {
+        authBtn.textContent = "☁️ Synchro Google";
+        authBtn.classList.remove("bg-emerald-50", "dark:bg-emerald-900/30", "text-emerald-700", "dark:text-emerald-300", "border-emerald-200", "dark:border-emerald-800");
+        authBtn.classList.add("bg-blue-50", "text-blue-700", "border-blue-200");
+      }
+    });
+
+    const closeModal = () => modal?.classList.add("hidden");
+    btnCloseModal?.addEventListener("click", closeModal);
+    btnCancelModal?.addEventListener("click", closeModal);
+
+    btnSaveConfig?.addEventListener("click", async () => {
+      try {
+        const raw = (configInput?.value || "").trim();
+        // Accepte du JSON pur ou un bloc JS "const firebaseConfig = { ... };"
+        const jsonMatch = raw.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) throw new Error("Impossible de trouver un objet { ... } valide.");
+        let parsed;
+        try {
+          parsed = JSON.parse(jsonMatch[0]);
+        } catch (e) {
+          // Convertit les clés JS sans guillemets en JSON valide
+          const normalized = jsonMatch[0]
+            .replace(/(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '"$2":')
+            .replace(/'/g, '"')
+            .replace(/,\s*}/g, "}");
+          parsed = JSON.parse(normalized);
+        }
+        cloudSync.saveCustomConfig(parsed);
+        closeModal();
+        showStatus("Configuration Firebase enregistrée ! Connexion en cours...");
+        await cloudSync.init();
+        await cloudSync.signInWithGoogle();
+      } catch (err) {
+        showStatus(`Config invalide : ${err.message}`, true);
+      }
+    });
+
+    authBtn.addEventListener("click", async () => {
+      if (cloudSync.user) {
+        if (confirm("Se déconnecter de la synchronisation Cloud Google ? (Vos données locales restent conservées)")) {
+          await cloudSync.signOut();
+          showStatus("Déconnecté du Cloud.");
+        }
+        return;
+      }
+
+      if (!cloudSync.isConfigured()) {
+        modal?.classList.remove("hidden");
+        return;
+      }
+
+      try {
+        await cloudSync.signInWithGoogle();
+        showStatus("Connecté ! Synchronisation de votre progression en cours...");
+      } catch (err) {
+        showStatus(`Erreur de connexion Google : ${err.message}`, true);
+      }
+    });
+
+    cloudSync.init();
+  }
 
   async function loadLibraryFromStorage() {
     try {
@@ -346,6 +493,32 @@ document.addEventListener("DOMContentLoaded", async () => {
       showStatus("Paquet démo chargé et enregistré dans votre bibliothèque !");
     } catch (err) {
       showStatus(`Impossible de charger le paquet démo : ${err.message}`, true);
+    }
+  });
+
+  // Chargement direct du paquet Vocabulaire Anglais
+  loadVocabBtn?.addEventListener("click", async () => {
+    try {
+      showStatus("Téléchargement du paquet Vocabulaire Anglais (206 cartes)...");
+      const response = await fetch("Vocabulaire_Anglais.apkg");
+      if (!response.ok) throw new Error("Fichier Vocabulaire_Anglais.apkg introuvable sur le serveur.");
+      const blob = await response.blob();
+      const arrayBuffer = await blob.arrayBuffer();
+
+      await libraryStore.savePackage("Vocabulaire_Anglais.apkg", "Vocabulaire Anglais (206 cartes)", arrayBuffer);
+      const savedPackages = await libraryStore.getAllPackages();
+      renderSavedPackagesList(savedPackages);
+
+      const result = await parser.loadApkg(arrayBuffer);
+      populateDecksAndTree(result.decks);
+      updateGlobalStats(result);
+      switchTab("study");
+
+      uploadSection.classList.add("hidden");
+      mainAppSection.classList.remove("hidden");
+      showStatus("Paquet Vocabulaire Anglais (206 cartes) chargé et prêt pour révision !");
+    } catch (err) {
+      showStatus(`Impossible de charger le paquet : ${err.message}`, true);
     }
   });
 
@@ -595,6 +768,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const currentCard = currentCards[currentIndex];
     const cardId = currentCard ? currentCard.id : null;
     statsTracker.recordReview(rating, cardId);
+
+    if (cloudSync && cloudSync.user) {
+      cloudSync.pushStats(statsTracker.data);
+    }
 
     updateHeaderGamification();
     nextCard();

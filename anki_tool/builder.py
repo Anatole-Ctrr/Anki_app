@@ -3,6 +3,7 @@ Générateur / Constructeur de fichiers .apkg Anki.
 Permet de créer facilement des paquets Anki avec cartes simples, cartes Cloze et médias.
 """
 
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -15,12 +16,23 @@ from typing import Dict, List, Optional, Union
 class AnkiPackageBuilder:
     """
     Constructeur orienté objet pour générer des fichiers .apkg Anki valides.
+    Prend en charge les paquets hiérarchiques (subdecks), les cartes standard et Cloze.
     """
 
-    def __init__(self, deck_name: str = "Mon Paquet Anki", deck_id: Optional[int] = None):
+    def __init__(
+        self,
+        deck_name: str = "Mon Paquet Anki",
+        deck_id: Optional[int] = None,
+        css: Optional[str] = None,
+        qfmt: Optional[str] = None,
+        afmt: Optional[str] = None,
+    ):
         self.deck_name = deck_name
         self.now = int(time.time())
         self.deck_id = deck_id or (self.now * 1000 + 2000)
+        self.custom_css = css
+        self.custom_qfmt = qfmt
+        self.custom_afmt = afmt
 
         self.model_basic_id = self.now * 1000 + 1000
         self.model_cloze_id = self.now * 1000 + 1001
@@ -28,23 +40,59 @@ class AnkiPackageBuilder:
         self.notes: List[Dict] = []
         self.media_files: Dict[str, bytes] = {}  # "photo.png" -> bytes
 
-    def add_card(self, front: str, back: str, tags: Optional[List[str]] = None) -> None:
+        # Dictionnaire des paquets enregistrés: did -> deck_dict
+        self.decks_registry: Dict[int, Dict] = {
+            1: {"id": 1, "name": "Default", "mod": self.now, "usn": 0, "desc": "", "collapsed": False},
+            self.deck_id: {
+                "id": self.deck_id,
+                "name": self.deck_name,
+                "mod": self.now,
+                "usn": -1,
+                "desc": f"Paquet créé le {time.strftime('%Y-%m-%d %H:%M')}",
+                "collapsed": False,
+            },
+        }
+        self.deck_name_to_id: Dict[str, int] = {self.deck_name: self.deck_id}
+        self._next_deck_counter = 1
+
+    def add_deck(self, name: str, desc: str = "") -> int:
+        """Enregistre un nouveau paquet ou sous-paquet (ex: 'Parent::Enfant') et retourne son ID."""
+        if name in self.deck_name_to_id:
+            return self.deck_name_to_id[name]
+        new_did = self.deck_id + self._next_deck_counter
+        self._next_deck_counter += 1
+        self.decks_registry[new_did] = {
+            "id": new_did,
+            "name": name,
+            "mod": self.now,
+            "usn": -1,
+            "desc": desc,
+            "collapsed": False,
+        }
+        self.deck_name_to_id[name] = new_did
+        return new_did
+
+    def add_card(self, front: str, back: str, tags: Optional[List[str]] = None, deck_name: Optional[str] = None) -> None:
         """Ajoute une carte standard (Question / Réponse)."""
+        target_did = self.add_deck(deck_name) if deck_name else self.deck_id
         self.notes.append({
             "model_id": self.model_basic_id,
             "fields": [front, back],
             "tags": tags or [],
+            "deck_id": target_did,
         })
 
-    def add_cloze_card(self, text: str, extra: str = "", tags: Optional[List[str]] = None) -> None:
+    def add_cloze_card(self, text: str, extra: str = "", tags: Optional[List[str]] = None, deck_name: Optional[str] = None) -> None:
         """
         Ajoute une carte à trou (Cloze deletion).
         Exemple : text = "La capitale de la France est {{c1::Paris}}."
         """
+        target_did = self.add_deck(deck_name) if deck_name else self.deck_id
         self.notes.append({
             "model_id": self.model_cloze_id,
             "fields": [text, extra],
             "tags": tags or [],
+            "deck_id": target_did,
         })
 
     def add_media(self, filename: str, content: bytes) -> None:
@@ -55,6 +103,12 @@ class AnkiPackageBuilder:
         """Génère le fichier .apkg final à l'emplacement spécifié."""
         out_path = Path(output_path).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        card_css = self.custom_css or (
+            ".card { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; "
+            "font-size: 20px; text-align: center; color: #1e293b; background-color: #ffffff; padding: 24px; line-height: 1.6; }\n"
+            ".cloze { font-weight: bold; color: #2563eb; }"
+        )
 
         models = {
             str(self.model_basic_id): {
@@ -69,8 +123,8 @@ class AnkiPackageBuilder:
                     {
                         "name": "Carte standard",
                         "ord": 0,
-                        "qfmt": "{{Front}}",
-                        "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
+                        "qfmt": self.custom_qfmt or "{{Front}}",
+                        "afmt": self.custom_afmt or "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
                         "bqfmt": "",
                         "bafmt": "",
                         "did": None,
@@ -80,7 +134,7 @@ class AnkiPackageBuilder:
                     {"name": "Front", "ord": 0, "sticky": False, "rtl": False, "font": "Arial", "size": 20},
                     {"name": "Back", "ord": 1, "sticky": False, "rtl": False, "font": "Arial", "size": 20},
                 ],
-                "css": ".card { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 20px; text-align: center; color: #1e293b; background-color: #ffffff; padding: 20px; line-height: 1.6; }\n.cloze { font-weight: bold; color: #2563eb; }",
+                "css": card_css,
             },
             str(self.model_cloze_id): {
                 "id": self.model_cloze_id,
@@ -105,21 +159,11 @@ class AnkiPackageBuilder:
                     {"name": "Text", "ord": 0, "sticky": False, "rtl": False, "font": "Arial", "size": 20},
                     {"name": "Extra", "ord": 1, "sticky": False, "rtl": False, "font": "Arial", "size": 20},
                 ],
-                "css": ".card { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 20px; text-align: center; color: #1e293b; background-color: #ffffff; padding: 20px; line-height: 1.6; }\n.cloze { font-weight: bold; color: #2563eb; }",
+                "css": card_css,
             },
         }
 
-        decks = {
-            "1": {"id": 1, "name": "Default", "mod": self.now, "usn": 0, "desc": "", "collapsed": False},
-            str(self.deck_id): {
-                "id": self.deck_id,
-                "name": self.deck_name,
-                "mod": self.now,
-                "usn": -1,
-                "desc": f"Paquet créé le {time.strftime('%Y-%m-%d %H:%M')}",
-                "collapsed": False,
-            },
-        }
+        decks = {str(k): v for k, v in self.decks_registry.items()}
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -148,7 +192,8 @@ class AnkiPackageBuilder:
             CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer);
             """)
 
-            conf = {"nextPos": 1, "activeDecks": [1, self.deck_id], "curDeck": self.deck_id}
+            active_dids = list(self.decks_registry.keys())
+            conf = {"nextPos": 1, "activeDecks": active_dids, "curDeck": self.deck_id}
             dconf = {"1": {"id": 1, "name": "Default"}}
             cur.execute(
                 "INSERT INTO col VALUES (1, ?, ?, ?, 11, 0, 0, 0, ?, ?, ?, ?, '{}')",
@@ -162,19 +207,21 @@ class AnkiPackageBuilder:
                 nid = note_id_start + i
                 cid = card_id_start + i
                 mid = n_info["model_id"]
+                target_did = n_info.get("deck_id", self.deck_id)
                 flds_list = n_info["fields"]
                 flds_joined = "\x1f".join(flds_list)
                 sfld = flds_list[0] if flds_list else ""
                 tags_str = f" {' '.join(n_info['tags'])} " if n_info["tags"] else ""
+                csum = int(hashlib.sha1(sfld.encode("utf-8")).hexdigest()[:8], 16) if sfld else 0
 
                 cur.execute(
-                    "INSERT INTO notes VALUES (?, ?, ?, ?, -1, ?, ?, ?, 0, 0, '')",
-                    (nid, f"guid_{i}_{self.now}", mid, self.now, tags_str, flds_joined, sfld),
+                    "INSERT INTO notes VALUES (?, ?, ?, ?, -1, ?, ?, ?, ?, 0, '')",
+                    (nid, f"guid_{i}_{self.now}", mid, self.now, tags_str, flds_joined, sfld, csum),
                 )
 
                 cur.execute(
                     "INSERT INTO cards VALUES (?, ?, ?, 0, ?, -1, 0, 0, ?, 0, 2500, 0, 0, 0, 0, 0, 0, '')",
-                    (cid, nid, self.deck_id, self.now, i + 1),
+                    (cid, nid, target_did, self.now, i + 1),
                 )
 
             conn.commit()

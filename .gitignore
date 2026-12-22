@@ -38,6 +38,11 @@ coverage.xml
 .DS_Store
 Thumbs.db
 
-# Anki Packages
+# Anki Packages (on inclut les paquets prêts à l'emploi pour GitHub Pages)
 *.apkg
 *.colpkg
+!Vocabulaire_Anglais.apkg
+!demo_deck.apkg
+
+# Photos manuscrites locales (non publiées sur GitHub)
+Vocab_Anglais/
