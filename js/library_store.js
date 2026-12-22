@@ -36,7 +36,7 @@ class LibraryStore {
     });
   }
 
-  async savePackage(id, name, arrayBuffer) {
+  async savePackage(id, name, arrayBuffer, timestamp = Date.now()) {
     await this.init();
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(this.storeName, "readwrite");
@@ -44,7 +44,7 @@ class LibraryStore {
       const item = {
         id,
         name,
-        timestamp: Date.now(),
+        timestamp,
         buffer: arrayBuffer,
       };
 

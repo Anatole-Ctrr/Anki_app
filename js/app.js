@@ -74,6 +74,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnSwapSides = document.getElementById("btn-swap-sides");
   const swapLabel = document.getElementById("swap-label");
   const btnShuffle = document.getElementById("btn-shuffle");
+  const btnDeleteCard = document.getElementById("btn-delete-card");
   const btnResetProgress = document.getElementById("btn-reset-progress");
 
   // Summary & Victory
@@ -94,8 +95,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const cloudSyncText = document.getElementById("cloud-sync-text");
 
   // --- État de l'application ---
-  let sessionsCache = new Map(); // deckName -> { knownIds: [], unknownIds: [], roundNumber, totalCards, lastUpdated }
+  let sessionsCache = new Map(); // deckName -> { knownIds: [], unknownIds: [], deletedCardIds: [], roundNumber, totalCards, lastUpdated }
   let flatDeckList = []; // Liste ordonnée des paquets/sous-paquets pour "Paquet suivant"
+  let activePackageId = null; // ID du fichier .apkg actuellement ouvert
   let activeDeckName = null;
   let activeDeckCards = []; // Array de cartes Anki du paquet actif
   let activeDeckCardMap = new Map(); // String(card.id) -> card
@@ -104,6 +106,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // État Quizlet du paquet actif
   let knownIds = new Set();
   let unknownIds = new Set();
+  let deletedCardIds = new Set();
   let roundQueue = []; // Array de String(card.id) à voir dans le tour en cours
   let roundIndex = 0;
   let roundNumber = 1;
@@ -184,6 +187,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     // Supporte aussi l'ancien format cardStages si des sessions existaient déjà
     let kIds = Array.isArray(raw.knownIds) ? raw.knownIds.map(String) : [];
     let uIds = Array.isArray(raw.unknownIds) ? raw.unknownIds.map(String) : [];
+    let dIds = Array.isArray(raw.deletedCardIds) ? raw.deletedCardIds.map(String) : [];
 
     if (kIds.length === 0 && uIds.length === 0 && raw.cardStages && typeof raw.cardStages === "object") {
       Object.entries(raw.cardStages).forEach(([id, st]) => {
@@ -192,10 +196,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
     }
 
+    const delSet = new Set(dIds);
+    const cleanKnown = Array.from(new Set(kIds.filter((id) => !delSet.has(id))));
+    const knownSet = new Set(cleanKnown);
+    const cleanUnknown = Array.from(new Set(uIds.filter((id) => !delSet.has(id) && !knownSet.has(id))));
+
     return {
       deckName: raw.deckName,
-      knownIds: Array.from(new Set(kIds)),
-      unknownIds: Array.from(new Set(uIds.filter((id) => !kIds.includes(id)))),
+      knownIds: cleanKnown,
+      unknownIds: cleanUnknown,
+      deletedCardIds: Array.from(delSet),
       roundNumber: raw.roundNumber || 1,
       totalCards: raw.totalCards || 0,
       lastUpdated: raw.lastUpdated || Date.now(),
@@ -204,12 +214,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function saveActiveSession() {
     if (!activeDeckName) return;
+    const activeTotal = activeDeckCards.filter((c) => !deletedCardIds.has(String(c.id))).length;
     const sessionData = {
       deckName: activeDeckName,
       knownIds: Array.from(knownIds),
       unknownIds: Array.from(unknownIds),
+      deletedCardIds: Array.from(deletedCardIds),
       roundNumber,
-      totalCards: activeDeckCards.length,
+      totalCards: activeTotal,
       lastUpdated: Date.now(),
     };
 
@@ -289,6 +301,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         const syncedMap = await cloudSync.syncAllSessions(learnStore);
         syncedMap.forEach((s, name) => sessionsCache.set(name, normalizeSession(s)));
+
+        // Synchronise également tous les fichiers .apkg (ajouts, mises à jour et suppressions)
+        const pkgSummary = await cloudSync.syncAllPackages(libraryStore);
+        await handleSyncedPackagesChange(pkgSummary, false);
+
         refreshSidebarTree();
 
         if (activeDeckName && sessionsCache.has(activeDeckName)) {
@@ -296,6 +313,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
 
         cloudSync.subscribeSessions(learnStore, applyRemoteSessions);
+        cloudSync.subscribePackages(libraryStore, (changes) => {
+          handleSyncedPackagesChange(changes, true);
+        });
       } else {
         if (cloudAuthLabel) cloudAuthLabel.textContent = "Google";
         cloudAuthBtn.classList.remove(
@@ -339,12 +359,75 @@ document.addEventListener("DOMContentLoaded", async () => {
   // 3. CHARGEMENT DES FICHIERS .APKG & BIBLIOTHÈQUE
   // =========================================================================
 
-  async function loadApkgBuffer(arrayBuffer, displayName, saveId = null) {
+  async function handleSyncedPackagesChange(changes, notify = false) {
+    if (!changes) return;
+    const { addedOrUpdated = [], deletedIds = [] } = changes;
+    if (addedOrUpdated.length === 0 && deletedIds.length === 0) return;
+
+    await renderLibraryList();
+    const allPkgs = await libraryStore.getAllPackages();
+
+    // Si le paquet actuellement ouvert a été supprimé sur un autre appareil
+    if (activePackageId && deletedIds.includes(activePackageId)) {
+      activePackageId = null;
+      activeDeckName = null;
+      if (allPkgs.length > 0) {
+        const nextPkg = allPkgs.sort((a, b) => b.timestamp - a.timestamp)[0];
+        await loadApkgBuffer(nextPkg.buffer, nextPkg.name, null, nextPkg.id);
+      } else {
+        parser.reset();
+        deckTreeContainer.innerHTML = `<p class="text-xs text-slate-400 italic px-2 py-3">Aucun paquet chargé.</p>`;
+        sidebarTotalCards.textContent = "0";
+        headerDeckTitle.textContent = "Anki Cards";
+        headerDeckSubtitle.textContent = "Sélectionnez un paquet";
+        globalProgressBar.style.width = "0%";
+        studyView.classList.add("hidden");
+        welcomeView.classList.remove("hidden");
+      }
+      if (notify) showStatus("Un paquet supprimé sur un autre appareil a été retiré ☁️");
+      return;
+    }
+
+    // Si aucun paquet n'est ouvert ou si le paquet actif a été mis à jour depuis un autre appareil
+    if (addedOrUpdated.length > 0) {
+      if (!activePackageId) {
+        const latest = allPkgs.sort((a, b) => b.timestamp - a.timestamp)[0];
+        if (latest) {
+          await loadApkgBuffer(latest.buffer, latest.name, null, latest.id);
+          if (notify) showStatus(`Nouveau paquet "${latest.name}" synchronisé ☁️`);
+        }
+      } else if (addedOrUpdated.includes(activePackageId)) {
+        const updatedPkg = allPkgs.find((p) => p.id === activePackageId);
+        if (updatedPkg) {
+          const prevDeck = activeDeckName;
+          await loadApkgBuffer(updatedPkg.buffer, updatedPkg.name, null, updatedPkg.id, prevDeck);
+          if (notify) showStatus(`Paquet "${updatedPkg.name}" mis à jour depuis le Cloud ☁️`);
+        }
+      } else if (notify) {
+        showStatus("Nouveau paquet disponible dans ta bibliothèque ☁️");
+      }
+    }
+  }
+
+  async function loadApkgBuffer(arrayBuffer, displayName, saveId = null, existingId = null, preferredDeckName = null) {
     try {
       showStatus(`Chargement de "${displayName}"...`);
+      const nowTs = Date.now();
       if (saveId) {
-        await libraryStore.savePackage(saveId, displayName, arrayBuffer);
+        activePackageId = saveId;
+        await libraryStore.savePackage(saveId, displayName, arrayBuffer, nowTs);
         await renderLibraryList();
+
+        // Envoie automatiquement le fichier .apkg dans Firestore si l'utilisateur est connecté
+        if (cloudSync && cloudSync.user) {
+          cloudSync.pushPackage(saveId, displayName, arrayBuffer, nowTs).then((res) => {
+            if (res && !res.ok && res.reason === "too_large") {
+              showStatus(`Paquet trop volumineux (> ${res.maxMb} Mo) pour la synchro Cloud.`, true);
+            }
+          });
+        }
+      } else if (existingId) {
+        activePackageId = existingId;
       }
 
       const result = await parser.loadApkg(arrayBuffer);
@@ -359,8 +442,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       tree.forEach((root) => expandedNodes.add(root.fullName));
       refreshSidebarTree();
 
-      // Sélectionne le premier sous-paquet (ou paquet racine) contenant des cartes
-      const firstSubdeck = flatDeckList.find((n) => n.children.length === 0 && n.allCards.length > 0) || flatDeckList[0];
+      // Restaure le sous-paquet précédent si possible, sinon le premier sous-paquet avec cartes
+      const preferredNode = preferredDeckName
+        ? flatDeckList.find((n) => n.fullName === preferredDeckName && n.allCards.length > 0)
+        : null;
+      const firstSubdeck =
+        preferredNode ||
+        flatDeckList.find((n) => n.children.length === 0 && n.allCards.length > 0) ||
+        flatDeckList[0];
       if (firstSubdeck) {
         selectDeckNode(firstSubdeck);
       }
@@ -445,19 +534,44 @@ document.addEventListener("DOMContentLoaded", async () => {
       openBtn.textContent = `📦 ${pkg.name}`;
       openBtn.onclick = () => {
         closeDrawer();
-        loadApkgBuffer(pkg.buffer, pkg.name);
+        loadApkgBuffer(pkg.buffer, pkg.name, null, pkg.id);
       };
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "text-slate-400 hover:text-red-500 text-xs px-1 cursor-pointer";
-      delBtn.title = "Supprimer de la bibliothèque";
+      delBtn.title = "Supprimer sur tous vos appareils";
       delBtn.textContent = "✕";
       delBtn.onclick = async (e) => {
         e.stopPropagation();
+        if (!confirm(`Supprimer le paquet "${pkg.name}"${cloudSync && cloudSync.user ? " sur tous vos appareils" : ""} ?`)) {
+          return;
+        }
         await libraryStore.deletePackage(pkg.id);
+        if (cloudSync && cloudSync.user) {
+          await cloudSync.deletePackage(pkg.id);
+        }
         await renderLibraryList();
-        showStatus(`"${pkg.name}" retiré.`);
+
+        if (activePackageId === pkg.id) {
+          activePackageId = null;
+          activeDeckName = null;
+          const remaining = await libraryStore.getAllPackages();
+          if (remaining.length > 0) {
+            const nextPkg = remaining.sort((a, b) => b.timestamp - a.timestamp)[0];
+            await loadApkgBuffer(nextPkg.buffer, nextPkg.name, null, nextPkg.id);
+          } else {
+            parser.reset();
+            deckTreeContainer.innerHTML = `<p class="text-xs text-slate-400 italic px-2 py-3">Aucun paquet chargé.</p>`;
+            sidebarTotalCards.textContent = "0";
+            headerDeckTitle.textContent = "Anki Cards";
+            headerDeckSubtitle.textContent = "Sélectionnez un paquet";
+            globalProgressBar.style.width = "0%";
+            studyView.classList.add("hidden");
+            welcomeView.classList.remove("hidden");
+          }
+        }
+        showStatus(`"${pkg.name}" supprimé${cloudSync && cloudSync.user ? " (synchronisé ☁️)" : ""}.`);
       };
 
       row.appendChild(openBtn);
@@ -467,8 +581,24 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   btnClearLibrary?.addEventListener("click", async () => {
-    if (confirm("Vider la bibliothèque locale de fichiers .apkg ?")) {
+    if (confirm("Vider toute la bibliothèque de fichiers .apkg (et supprimer du Cloud si connecté) ?")) {
+      const existing = await libraryStore.getAllPackages();
       await libraryStore.clearAll();
+      if (cloudSync && cloudSync.user) {
+        for (const pkg of existing) {
+          await cloudSync.deletePackage(pkg.id);
+        }
+      }
+      activePackageId = null;
+      activeDeckName = null;
+      parser.reset();
+      deckTreeContainer.innerHTML = `<p class="text-xs text-slate-400 italic px-2 py-3">Aucun paquet chargé.</p>`;
+      sidebarTotalCards.textContent = "0";
+      headerDeckTitle.textContent = "Anki Cards";
+      headerDeckSubtitle.textContent = "Sélectionnez un paquet";
+      globalProgressBar.style.width = "0%";
+      studyView.classList.add("hidden");
+      welcomeView.classList.remove("hidden");
       await renderLibraryList();
       showStatus("Bibliothèque vidée.");
     }
@@ -541,29 +671,37 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function getDeckMasteryCounts(node) {
-    const total = node.allCards.length;
-    if (total === 0) return { known: 0, total: 0, pct: 0 };
+    if (node.allCards.length === 0) return { known: 0, total: 0, pct: 0 };
 
-    // Compte combien de cartes de ce nœud sont connues dans sa session ou dans celles de ses enfants
+    // Agrège les cartes connues et supprimées du nœud et de ses sous-paquets
     const knownSet = new Set();
-    const ownSession = sessionsCache.get(node.fullName);
-    if (ownSession) {
-      ownSession.knownIds.forEach((id) => knownSet.add(String(id)));
-    }
+    const deletedSet = new Set();
+    const collectFromSession = (fullName) => {
+      const s = sessionsCache.get(fullName);
+      if (!s) return;
+      (s.knownIds || []).forEach((id) => knownSet.add(String(id)));
+      (s.deletedCardIds || []).forEach((id) => deletedSet.add(String(id)));
+    };
+
+    collectFromSession(node.fullName);
     if (node.children.length > 0) {
       const walkChildren = (n) => {
-        const s = sessionsCache.get(n.fullName);
-        if (s) s.knownIds.forEach((id) => knownSet.add(String(id)));
+        collectFromSession(n.fullName);
         n.children.forEach(walkChildren);
       };
       node.children.forEach(walkChildren);
     }
 
+    let total = 0;
     let known = 0;
     node.allCards.forEach((c) => {
-      if (knownSet.has(String(c.id))) known++;
+      const cid = String(c.id);
+      if (deletedSet.has(cid)) return;
+      total++;
+      if (knownSet.has(cid)) known++;
     });
 
+    if (total === 0) return { known: 0, total: 0, pct: 100 };
     return { known, total, pct: Math.round((known / total) * 100) };
   }
 
@@ -682,35 +820,46 @@ document.addEventListener("DOMContentLoaded", async () => {
     refreshSidebarTree();
   }
 
+  function getActiveVisibleCards() {
+    return activeDeckCards.filter((c) => !deletedCardIds.has(String(c.id)));
+  }
+
   function restoreSessionStateForActiveDeck(savedSession) {
     knownIds = new Set();
     unknownIds = new Set();
+    deletedCardIds = new Set();
     undoStack = [];
     roundNumber = 1;
 
     if (savedSession) {
       const validIds = new Set(activeDeckCards.map((c) => String(c.id)));
+      (savedSession.deletedCardIds || []).forEach((id) => {
+        if (validIds.has(String(id))) deletedCardIds.add(String(id));
+      });
       (savedSession.knownIds || []).forEach((id) => {
-        if (validIds.has(String(id))) knownIds.add(String(id));
+        if (validIds.has(String(id)) && !deletedCardIds.has(String(id))) {
+          knownIds.add(String(id));
+        }
       });
       (savedSession.unknownIds || []).forEach((id) => {
-        if (validIds.has(String(id)) && !knownIds.has(String(id))) {
+        if (validIds.has(String(id)) && !deletedCardIds.has(String(id)) && !knownIds.has(String(id))) {
           unknownIds.add(String(id));
         }
       });
       roundNumber = savedSession.roundNumber || 1;
     }
 
-    // Construit la file du tour avec toutes les cartes NON connues
-    const remainingIds = activeDeckCards
+    const visibleCards = getActiveVisibleCards();
+    const remainingIds = visibleCards
       .map((c) => String(c.id))
       .filter((id) => !knownIds.has(id));
 
     roundQueue = remainingIds;
     roundIndex = 0;
 
-    if (activeDeckCards.length === 0) {
-      showStatus("Ce paquet ne contient aucune carte.", true);
+    if (visibleCards.length === 0) {
+      showVictoryStage();
+      updateProgressUI();
       return;
     }
 
@@ -736,7 +885,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     stageVictory.classList.add("hidden");
     stageRoundSummary.classList.remove("hidden");
 
-    const remainingCount = activeDeckCards.length - knownIds.size;
+    const remainingCount = getActiveVisibleCards().length - knownIds.size;
     summaryTitle.textContent = `Fin du tour ${roundNumber}`;
     summarySubtitle.textContent =
       remainingCount === 1
@@ -753,7 +902,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     stageRoundSummary.classList.add("hidden");
     stageVictory.classList.remove("hidden");
 
-    victorySubtitle.textContent = `${activeDeckCards.length} sur ${activeDeckCards.length} cartes connues en ${roundNumber} tour${roundNumber > 1 ? "s" : ""} !`;
+    const visibleCount = getActiveVisibleCards().length;
+    victorySubtitle.textContent =
+      visibleCount === 0
+        ? "Toutes les cartes de ce paquet ont été supprimées."
+        : `${visibleCount} sur ${visibleCount} cartes connues en ${roundNumber} tour${roundNumber > 1 ? "s" : ""} !`;
 
     // Cherche le sous-paquet suivant s'il existe
     const leafDecks = flatDeckList.filter((n) => n.children.length === 0 && n.allCards.length > 0);
@@ -770,10 +923,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function updateProgressUI() {
-    const total = activeDeckCards.length;
+    const total = getActiveVisibleCards().length;
     const known = knownIds.size;
     const unknown = unknownIds.size;
-    const pct = total > 0 ? Math.round((known / total) * 100) : 0;
+    const pct = total > 0 ? Math.round((known / total) * 100) : 100;
 
     globalProgressBar.style.width = `${pct}%`;
     badgeRound.textContent = `Tour ${roundNumber}`;
@@ -788,7 +941,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderCurrentCard() {
     if (roundIndex >= roundQueue.length) {
-      const remainingIds = activeDeckCards
+      const remainingIds = getActiveVisibleCards()
         .map((c) => String(c.id))
         .filter((id) => !knownIds.has(id));
 
@@ -903,7 +1056,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function startNextRound() {
-    const remainingIds = activeDeckCards
+    const remainingIds = getActiveVisibleCards()
       .map((c) => String(c.id))
       .filter((id) => !knownIds.has(id));
 
@@ -922,17 +1075,39 @@ document.addEventListener("DOMContentLoaded", async () => {
     saveActiveSession();
   }
 
+  async function deleteCurrentCard() {
+    if (stageCard.classList.contains("hidden") || roundIndex >= roundQueue.length || isAnimatingAnswer) return;
+    if (!confirm(`Supprimer cette carte${cloudSync && cloudSync.user ? " sur tous vos appareils" : ""} ?`)) return;
+
+    const cardId = roundQueue[roundIndex];
+    deletedCardIds.add(cardId);
+    knownIds.delete(cardId);
+    unknownIds.delete(cardId);
+    roundQueue.splice(roundIndex, 1);
+
+    await saveActiveSession();
+    renderCurrentCard();
+    showStatus(`Carte supprimée${cloudSync && cloudSync.user ? " (synchronisé ☁️)" : ""}.`);
+  }
+
   async function restartActiveDeck() {
     if (!activeDeckName) return;
     knownIds.clear();
     unknownIds.clear();
+    if (deletedCardIds.size > 0 && confirm(`Restaurer aussi les ${deletedCardIds.size} carte(s) supprimée(s) de ce paquet ?`)) {
+      deletedCardIds.clear();
+    }
     roundNumber = 1;
     undoStack = [];
-    roundQueue = activeDeckCards.map((c) => String(c.id));
+    roundQueue = getActiveVisibleCards().map((c) => String(c.id));
     roundIndex = 0;
 
-    showCardStage();
-    renderCurrentCard();
+    if (roundQueue.length === 0) {
+      showVictoryStage();
+    } else {
+      showCardStage();
+      renderCurrentCard();
+    }
     await saveActiveSession();
     showStatus("Paquet réinitialisé !");
   }
@@ -944,6 +1119,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   btnUndo?.addEventListener("click", undoLastAnswer);
   btnNextRound?.addEventListener("click", startNextRound);
   btnRestartDeck?.addEventListener("click", restartActiveDeck);
+  btnDeleteCard?.addEventListener("click", deleteCurrentCard);
 
   btnSwapSides?.addEventListener("click", () => {
     swapSides = !swapSides;
@@ -1101,7 +1277,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const savedPackages = await libraryStore.getAllPackages();
     if (savedPackages.length > 0) {
       const latest = savedPackages.sort((a, b) => b.timestamp - a.timestamp)[0];
-      await loadApkgBuffer(latest.buffer, latest.name);
+      await loadApkgBuffer(latest.buffer, latest.name, null, latest.id);
     }
   } catch (e) {
     console.warn("Erreur au chargement initial de la bibliothèque :", e);

@@ -57,15 +57,15 @@
   <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
 
   <!-- Stockage IndexedDB local -->
-  <script src="js/library_store.js"></script>
-  <script src="js/learn_store.js"></script>
+  <script src="js/library_store.js?v=3"></script>
+  <script src="js/learn_store.js?v=3"></script>
 
   <!-- Firebase SDK (Auth Google + Firestore temps réel) -->
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
-  <script src="js/firebase_config.js?v=2"></script>
-  <script src="js/cloud_sync.js?v=2"></script>
+  <script src="js/firebase_config.js?v=3"></script>
+  <script src="js/cloud_sync.js?v=3"></script>
 </head>
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 h-[100dvh] flex flex-col overflow-hidden font-sans antialiased">
 
@@ -360,7 +360,11 @@
                 <span>🔀</span>
                 <span class="hidden sm:inline">Mélanger</span>
               </button>
-              <button id="btn-reset-progress" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-red-500 transition-colors cursor-pointer" title="Réinitialiser la progression de ce paquet">
+              <button id="btn-delete-card" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 text-slate-500 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer" title="Supprimer cette carte sur tous vos appareils">
+                <span>🗑️</span>
+                <span class="hidden sm:inline">Supprimer</span>
+              </button>
+              <button id="btn-reset-progress" type="button" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-amber-600 transition-colors cursor-pointer" title="Réinitialiser la progression de ce paquet">
                 <span>🔄</span>
                 <span class="hidden sm:inline">Reset</span>
               </button>
@@ -377,6 +381,6 @@
 
   <!-- Scripts Application -->
   <script src="js/anki_parser.js"></script>
-  <script src="js/app.js?v=2"></script>
+  <script src="js/app.js?v=3"></script>
 </body>
 </html>
